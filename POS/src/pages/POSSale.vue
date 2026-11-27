@@ -2111,10 +2111,7 @@ function rfidHandPickedQty(itemCode) {
 
 async function rfidCheck(itemCode) {
 	try {
-		return await call("rfid_retail.api.pos.manual_add_check", {
-			item_code: itemCode,
-			pos_profile: shiftStore.profileName,
-		});
+		return await rfidStore.manualAddCheck(itemCode);
 	} catch (error) {
 		return null; // never block a sale because the check failed; the server still checks on submit
 	}
@@ -2499,8 +2496,8 @@ async function handleProceedToPayment() {
 		showWarning(__("Please add items to cart before proceeding to payment"));
 		return;
 	}
-	if (rfidStore.enabled && offlineStore.isOffline) {
-		showWarning(__("RFID counter needs a connection to complete the sale"));
+	if (rfidStore.enabled && offlineStore.isOffline && !rfidStore.offlineReady) {
+		showWarning(__("This RFID counter has no saved tag list yet, so it cannot bill offline. Connect once to download it."));
 		return;
 	}
 	if (cartStore.exchange && offlineStore.isOffline) {
@@ -2608,6 +2605,7 @@ async function handlePaymentCompleted(paymentData) {
 		const draftIdToDelete = cartStore.currentDraftId;
 
 		if (offlineStore.isOffline) {
+			const rfidOffline = rfidStore.offlineExtras();
 			// Use the same item transformation as online flow for consistency
 			// This ensures rate, discount_percentage, discount_amount, and pricing_rules
 			// are all correctly formatted for ERPNext
@@ -2631,6 +2629,8 @@ async function handlePaymentCompleted(paymentData) {
 				is_credit_sale: paymentData.is_credit_sale ? 1 : 0,
 				receivable_account: paymentData.receivable_account || null,
 				edited_from: editingOfflineContext?.originalOfflineId || null,
+				// RFID counter: the codes read, turned into a basket when the bill syncs
+				...rfidOffline,
 			};
 
 			// Save to the offline queue first so we can use the worker's
@@ -2688,6 +2688,8 @@ async function handlePaymentCompleted(paymentData) {
 			uiStore.setLastOfflinePrintDoc(offlinePrintDoc);
 			cacheOfflineReceiptPayload(offlineReceiptName, offlinePrintDoc);
 			uiStore.showPaymentDialog = false;
+			// Before the cart is cleared, so the tray does not take the sold pieces off one by one
+			rfidStore.finishOfflineSale(rfidOffline);
 			cartStore.clearCart();
 			// Reset cart hash after successful payment
 			previousCartHash = "";
@@ -3009,7 +3011,7 @@ function logoutWithCloseShift() {
  */
 async function holdCart() {
 	const rfid = rfidStore.holdState();
-	if (rfid && offlineStore.isOffline) {
+	if (rfid && offlineStore.isOffline && !rfidStore.local) {
 		showWarning(__("RFID counter needs a connection to hold this bill"));
 		return null;
 	}
@@ -3411,6 +3413,23 @@ async function handleEditOfflineInvoice(invoice) {
 					item.quantity || item.qty || 1,
 					true,
 					shiftStore.currentProfile
+				);
+			}
+		}
+
+		// RFID counter: the pieces read on that bill go back on the tray
+		const rfidReads = invoiceData.rfid_offline;
+		if (rfidStore.enabled && rfidReads?.codes?.length) {
+			rfidStore.releaseOfflineCodes(rfidReads);
+			const { missing, events } = await rfidStore.restore({
+				basket: null,
+				epcs: rfidReads.codes,
+				keys: rfidReads.keys || [],
+			});
+			if (missing || events?.length) {
+				showWarning(
+					events?.[0]?.message ||
+						__("{0} piece(s) of this bill could not be read again. Check the tray.", [missing])
 				);
 			}
 		}

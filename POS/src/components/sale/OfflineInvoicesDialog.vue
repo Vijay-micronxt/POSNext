@@ -120,6 +120,12 @@
 										{{ __("Printed") }}
 									</span>
 								</div>
+								<p
+									v-if="invoice.error"
+									class="mt-2 whitespace-pre-line rounded-md bg-red-50 px-2 py-1.5 text-xs text-red-700"
+								>
+									{{ invoice.error }}
+								</p>
 								<div
 									class="mt-2 flex flex-col gap-1 text-xs sm:text-sm text-gray-600"
 								>

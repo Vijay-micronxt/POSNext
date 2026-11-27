@@ -1405,6 +1405,8 @@ export function useInvoice() {
 			return;
 		}
 
+		// Remembered per profile, so a bill started with no connection still gets the default customer
+		const cacheKey = `pos_next_default_customer_${posProfile.value}`;
 		try {
 			const result = await getDefaultCustomerResource.submit({
 				pos_profile: posProfile.value,
@@ -1419,7 +1421,22 @@ export function useInvoice() {
 					customer_group: result.customer_group,
 				};
 			}
+			try {
+				localStorage.setItem(cacheKey, JSON.stringify(customer.value));
+			} catch {
+				// storage blocked: the next offline bill just starts without a customer
+			}
 		} catch (error) {
+			let saved = null;
+			try {
+				saved = JSON.parse(localStorage.getItem(cacheKey) || "null");
+			} catch {
+				saved = null;
+			}
+			if (saved?.name) {
+				customer.value = saved;
+				return;
+			}
 			// Silently fail - default customer is optional
 			console.log("No default customer set in POS Profile");
 		}

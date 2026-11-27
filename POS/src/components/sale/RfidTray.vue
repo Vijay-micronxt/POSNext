@@ -18,18 +18,22 @@
 				v-model="reads"
 				type="text"
 				class="h-9 min-w-0 flex-1 rounded-lg border border-gray-300 px-3 text-sm focus:border-indigo-500 focus:outline-none"
-				:placeholder="offline ? __('RFID needs a connection') : __('Place garments on the tray or scan a tag')"
-				:disabled="offline"
+				:placeholder="blocked ? __('RFID needs a connection: no saved tag list yet') : __('Place garments on the tray or scan a tag')"
+				:disabled="blocked"
 				@keydown.enter.prevent="readTray"
 				@paste="onPaste"
 			/>
 			<button
 				class="h-9 rounded-lg bg-indigo-600 px-3 text-sm font-medium text-white disabled:opacity-50"
-				:disabled="offline || !reads.trim()"
+				:disabled="blocked || !reads.trim()"
 				@click="readTray"
 			>
 				{{ rfid.busy ? __("Reading…") : __("Read") }}
 			</button>
+		</div>
+
+		<div v-if="offline && !blocked" class="mt-1 text-xs text-amber-700">
+			{{ __("Offline: tags checked against the list saved {0}. The bill is checked again when it syncs.", [savedAt]) }}
 		</div>
 
 		<label v-if="rfid.config.allow_label_fallback" class="mt-1 flex items-center gap-1.5 text-xs text-gray-500">
@@ -126,6 +130,7 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { Dialog, FeatherIcon } from "frappe-ui";
 import { useToast } from "@/composables/useToast";
+import { getCachedItem } from "@/utils/offline";
 import { useItemSearchStore } from "@/stores/itemSearch";
 import { usePOSCartStore } from "@/stores/posCart";
 import { usePosRfidStore } from "@/stores/posRfid";
@@ -144,6 +149,9 @@ const labelMode = ref(false);
 const inputRef = ref(null);
 const itemCache = new Map();
 const offline = computed(() => syncStore.isOffline);
+// Offline without a saved tag list nothing can be checked, so reading is off
+const blocked = computed(() => offline.value && !rfid.offlineReady);
+const savedAt = computed(() => (rfid.snapshotAt ? String(rfid.snapshotAt).slice(0, 16) : "-"));
 
 function splitCodes(text) {
 	return text
@@ -196,7 +204,10 @@ async function readTray() {
 
 async function itemDetails(itemCode) {
 	if (!itemCache.has(itemCode)) {
-		itemCache.set(itemCode, await itemStore.searchByBarcode(itemCode));
+		// offline: the item list saved on this device
+		const item = rfid.local ? await getCachedItem(itemCode) : await itemStore.searchByBarcode(itemCode);
+		if (!item) throw new Error(__("{0} is not in this device's saved item list.", [itemCode]));
+		itemCache.set(itemCode, item);
 	}
 	return itemCache.get(itemCode);
 }
@@ -211,7 +222,13 @@ function schedulePush() {
 /** Complete units on the tray -> cart lines (with their serial number when the item has one). */
 async function pushCompleteUnits() {
 	for (const line of rfid.pendingForCart()) {
-		const details = await itemDetails(line.item_code);
+		let details;
+		try {
+			details = await itemDetails(line.item_code);
+		} catch (error) {
+			showError(error.message);
+			continue;
+		}
 		const unit = line.serial_no
 			? { ...details, serial_no: line.serial_no, has_serial_no: 1, quantity: 1 }
 			: { ...details, quantity: 1 };

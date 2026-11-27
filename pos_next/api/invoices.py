@@ -1362,6 +1362,11 @@ def submit_invoice(invoice=None, data=None):
 	invoice_submitted = False
 
 	try:
+		# Offline bill from an RFID counter: its tray reads become an RFID basket first
+		from pos_next.api.rfid import attach_offline_basket
+
+		attach_offline_basket(invoice)
+
 		invoice_name = invoice.get("name")
 
 		# Get or create invoice
