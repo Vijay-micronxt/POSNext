@@ -1624,6 +1624,7 @@ export function useInvoice() {
 		computeLineTax,
 		rebuildIncrementalCache,
 		formatItemsForSubmission,
+		buildCustomerCreditPayload,
 		resolveUomPricing,
 
 		// Resources

@@ -5,6 +5,7 @@ import { db } from "./db";
 import { offlineState } from "./offlineState";
 import { removeOfflineReceiptPayload } from "./offlineReceiptCache";
 import { generateOfflineId } from "./uuid";
+import { syncOfflineCustomers } from "./counterData";
 
 // Re-export for backwards compatibility
 export { generateOfflineId };
@@ -412,6 +413,8 @@ export const syncOfflineInvoices = async () => {
 	}
 
 	return await syncMutex.withLock(async () => {
+		// Customers added offline first: their bills need the real customer
+		await syncOfflineCustomers();
 		const pendingInvoices = await getOfflineInvoices();
 
 		if (!pendingInvoices.length) {

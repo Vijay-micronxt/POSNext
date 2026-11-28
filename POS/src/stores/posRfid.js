@@ -696,11 +696,12 @@ export const usePosRfidStore = defineStore("posRfid", () => {
 	 * if the held one cannot be resumed. Null when nothing on the tray belongs to this bill.
 	 */
 	function holdState() {
-		if (!enabled.value || !basket.value) return null;
+		// Offline there is no server basket, but the codes read still go with the draft
+		if (!enabled.value || (!basket.value && !local.value)) return null;
 		const hasUnread = Object.keys(unread.value || {}).length > 0;
 		if (!lines.value.length && !hasUnread) return null;
 		return {
-			basket: canHold.value ? basket.value : null,
+			basket: canHold.value && !local.value ? basket.value : null,
 			keys: [...inCart.value],
 			epcs: [...new Set(lines.value.flatMap(lineCodes))],
 		};

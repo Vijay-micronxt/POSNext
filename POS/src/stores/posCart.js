@@ -115,6 +115,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		computeLineTax,
 		rebuildIncrementalCache,
 		formatItemsForSubmission,
+		buildCustomerCreditPayload,
 		roundPayableActive,
 		billDiscount,
 		roundedBillDiscount,
@@ -2006,6 +2007,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		applyOffersResource,
 		buildOfferEvaluationPayload,
 		formatItemsForSubmission,
+		buildCustomerCreditPayload,
 
 		// Offers removed by the cashier on this bill
 		declinedOffers,

@@ -1264,6 +1264,13 @@ import { offlineWorker } from "@/utils/offline/workerClient";
 import { cacheOfflineReceiptPayload } from "@/utils/offline/offlineReceiptCache";
 import { cacheInvoiceHistory, getCachedInvoiceHistory } from "@/utils/offline/sync";
 import {
+	isOfflineCustomer,
+	offlineCreditLimitProblem,
+	offlineCustomerDetails,
+	resolveOfflineCustomer,
+	watchCounterData,
+} from "@/utils/offline/counterData";
+import {
 	closePrintWindow,
 	hydrateLocalOnlyInvoice,
 	openPrintWindow,
@@ -1705,6 +1712,8 @@ onMounted(async () => {
 				: offlineStore.preloadDataForOffline(shiftStore.currentProfile),
 			draftsStore.updateDraftsCount(),
 		]);
+		// Bills for returns, customer balances: kept for offline use, refreshed every 10 minutes
+		watchCounterData(shiftStore.profileName, cartStore.posOpeningShift);
 
 		// Wait for settings (required for tax rules) + all background ops
 		const [settingsResult] = await Promise.allSettled([settingsPromise, backgroundOps]);
@@ -2042,6 +2051,7 @@ async function handleShiftOpened() {
 			: offlineStore.preloadDataForOffline(shiftStore.currentProfile),
 		draftsStore.updateDraftsCount(),
 	]);
+	watchCounterData(shiftStore.profileName, cartStore.posOpeningShift);
 
 	// Wait for settings (required for tax rules) + all background ops
 	const [settingsResult] = await Promise.allSettled([settingsPromise, backgroundOps]);
@@ -2500,9 +2510,19 @@ async function handleProceedToPayment() {
 		showWarning(__("This RFID counter has no saved tag list yet, so it cannot bill offline. Connect once to download it."));
 		return;
 	}
-	if (cartStore.exchange && offlineStore.isOffline) {
-		showWarning(__("An exchange needs a connection. Connect or cancel the exchange."));
+	if (offlineStore.isOffline && cartStore.targetDoctype === "Sales Order") {
+		showWarning(__("A Sales Order needs a connection. Connect, or switch to Sales Invoice."));
 		return;
+	}
+	// A customer added offline: online, the bill needs the real customer
+	const cartCustomerName = cartStore.customer?.name || cartStore.customer;
+	if (!offlineStore.isOffline && isOfflineCustomer(cartCustomerName)) {
+		const real = await resolveOfflineCustomer(cartCustomerName);
+		if (!real) {
+			showWarning(__("The customer added offline could not be saved yet. Try again in a moment."));
+			return;
+		}
+		await cartStore.setCustomer({ ...(cartStore.customer || {}), ...real });
 	}
 	if (rfidStore.blocked) {
 		showWarning(__("A set on the tray is incomplete. Read the missing pieces or remove it."));
@@ -2605,6 +2625,41 @@ async function handlePaymentCompleted(paymentData) {
 		const draftIdToDelete = cartStore.currentDraftId;
 
 		if (offlineStore.isOffline) {
+			// Same split as the online flow: customer credit and exchange are not payment rows
+			const { invoicePayments, redeemedCustomerCredit, customerCreditDict } =
+				cartStore.buildCustomerCreditPayload(JSON.parse(JSON.stringify(cartStore.payments)));
+			const offlineCustomer = await offlineCustomerDetails(customerValue);
+			if (isOfflineCustomer(customerValue) && !offlineCustomer) {
+				showWarning(__("The customer added offline is missing on this counter. Pick the customer again."));
+				uiStore.showPaymentDialog = false;
+				closePrintWindow(printWindow);
+				return;
+			}
+			const dueOnAccount =
+				(cartStore.grandTotal || 0) -
+				invoicePayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0) -
+				(redeemedCustomerCredit || 0) -
+				(paymentData.write_off_amount || 0) -
+				(cartStore.exchange?.total || 0);
+			const limitProblem = await offlineCreditLimitProblem(
+				cartStore.posProfile,
+				customerValue,
+				dueOnAccount
+			);
+			if (limitProblem) {
+				showWarning(limitProblem);
+				closePrintWindow(printWindow);
+				return;
+			}
+			const exchangeData =
+				cartStore.exchange?.items?.length
+					? {
+							items: JSON.parse(JSON.stringify(cartStore.exchange.items)),
+							reason: cartStore.exchange.reason,
+							refund_mode: cartStore.exchange.refund_mode || null,
+							keep_credit: cartStore.exchange.keep_credit ? 1 : 0,
+					  }
+					: null;
 			const rfidOffline = rfidStore.offlineExtras();
 			// Use the same item transformation as online flow for consistency
 			// This ensures rate, discount_percentage, discount_amount, and pricing_rules
@@ -2617,7 +2672,15 @@ async function handlePaymentCompleted(paymentData) {
 				company: shiftStore.profileCompany,
 				customer: customerValue || shiftStore.profileCustomer,
 				items: preparedItems,
-				payments: JSON.parse(JSON.stringify(cartStore.payments)),
+				payments: invoicePayments,
+				...(redeemedCustomerCredit > 0
+					? {
+							redeemed_customer_credit: redeemedCustomerCredit,
+							customer_credit_dict: customerCreditDict,
+					  }
+					: {}),
+				...(exchangeData ? { exchange: exchangeData } : {}),
+				...(offlineCustomer ? { offline_customer: offlineCustomer } : {}),
 				sales_team: JSON.parse(JSON.stringify(cartStore.salesTeam || [])),
 				grand_total: cartStore.grandTotal,
 				total_tax: cartStore.totalTax,
