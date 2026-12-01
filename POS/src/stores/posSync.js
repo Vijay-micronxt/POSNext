@@ -244,6 +244,52 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 	}
 
 	/**
+	 * Bills left in the queue when the tab was closed offline and opened again online never see
+	 * an offline -> online change, so nothing sent them. Called once the POS has loaded.
+	 * @returns {Promise<number>} Bills still waiting after the attempt
+	 */
+	async function syncLeftoverBills() {
+		await updatePendingCount();
+		if (isOffline.value || !pendingInvoicesCount.value) {
+			return pendingInvoicesCount.value;
+		}
+
+		log.info(`Sending ${pendingInvoicesCount.value} bill(s) left from an earlier offline session`);
+		try {
+			const result = await syncPending();
+			if (result.success > 0) {
+				showSuccess(__("{0} offline bill(s) sent to the server", [result.success]));
+			}
+			if (result.failed > 0) {
+				showWarning(
+					__("{0} offline bill(s) could not be sent. Open Offline Invoices to see why.", [
+						result.failed,
+					])
+				);
+			}
+		} catch (error) {
+			log.error("Sending leftover offline bills failed", error);
+		}
+		return pendingInvoicesCount.value;
+	}
+
+	/**
+	 * Asks the browser not to clear the offline database on its own when the disk runs low.
+	 * Chrome decides without a prompt; a refusal changes nothing else.
+	 */
+	async function keepOfflineDataSafe() {
+		try {
+			if (!navigator.storage?.persist) return;
+			if (await navigator.storage.persisted()) return;
+			const granted = await navigator.storage.persist();
+			log.info(`Persistent storage ${granted ? "granted" : "not granted"} for offline bills`);
+		} catch (error) {
+			log.warn("Could not ask for persistent storage", error);
+		}
+	}
+	keepOfflineDataSafe();
+
+	/**
 	 * Preload data for offline use (payment methods, customers)
 	 * @param {Object} currentProfile - Current POS profile
 	 */
@@ -427,6 +473,7 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 		updatePendingCount,
 		deleteOfflineInvoice,
 		syncAllPending,
+		syncLeftoverBills,
 		preloadDataForOffline,
 		checkOfflineCacheAvailability,
 		checkCacheReady,

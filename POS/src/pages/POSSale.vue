@@ -1736,6 +1736,9 @@ onMounted(async () => {
 		// Load tax rules (depends on settings being loaded)
 		await cartStore.loadTaxRules(shiftStore.profileName, posSettingsStore.settings);
 
+		// Bills left from a tab closed while offline: nothing else sends them
+		offlineStore.syncLeftoverBills();
+
 		_initializedKey = `${shiftStore.profileName}::${shiftStore.currentShift?.name}`;
 	}
 });
@@ -2069,6 +2072,7 @@ async function handleShiftOpened() {
 
 	// Load tax rules (depends on settings being loaded)
 	await cartStore.loadTaxRules(shiftStore.profileName, posSettingsStore.settings);
+	offlineStore.syncLeftoverBills();
 
 	_initializedProfile = shiftStore.profileName;
 
@@ -3009,10 +3013,29 @@ async function handleOptionSelected(option) {
 	}
 }
 
-function handleCloseShift() {
+/**
+ * Offline bills belong to this shift: closing it before they reach the server leaves them out of
+ * the closing totals. Sends them first; any that still cannot go keep the shift open.
+ */
+async function offlineBillsBlockClosing() {
+	const left = await offlineStore.syncLeftoverBills();
+	if (!left) return false;
+
+	showWarning(
+		offlineStore.isOffline
+			? __("{0} offline bill(s) are not on the server yet. Connect to the internet before closing the shift.", [left])
+			: __("{0} offline bill(s) could not be sent. Sort them out in Offline Invoices before closing the shift.", [left])
+	);
+	await offlineStore.loadPendingInvoices();
+	uiStore.showOfflineInvoicesDialog = true;
+	return true;
+}
+
+async function handleCloseShift() {
 	if (!canAccessShiftActions.value) {
 		return;
 	}
+	if (await offlineBillsBlockClosing()) return;
 
 	uiStore.showCloseShiftDialog = true;
 }
@@ -3060,10 +3083,12 @@ async function confirmLogout() {
 	session.logout.submit();
 }
 
-function logoutWithCloseShift() {
+async function logoutWithCloseShift() {
+	uiStore.showLogoutDialog = false;
+	if (await offlineBillsBlockClosing()) return;
+
 	// Open close shift dialog and remember to logout after closing
 	logoutAfterClose.value = true;
-	uiStore.showLogoutDialog = false;
 	uiStore.showCloseShiftDialog = true;
 }
 
