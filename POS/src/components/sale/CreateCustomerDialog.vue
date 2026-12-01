@@ -310,7 +310,11 @@
 import { usePOSPermissions } from "@/composables/usePermissions";
 import { useToast } from "@/composables/useToast";
 import { useCountriesStore } from "@/stores/countries";
+import { usePOSShiftStore } from "@/stores/posShift";
 import { logger } from "@/utils/logger";
+import { isOffline } from "@/utils/offline";
+import { addOfflineCustomer } from "@/utils/offline/counterData";
+import { db } from "@/utils/offline/db";
 import { Button, Dialog, Input, createResource } from "frappe-ui";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
@@ -321,6 +325,7 @@ const log = logger.create("CreateCustomerDialog");
 // =============================================================================
 
 const countriesStore = useCountriesStore();
+const shiftStore = usePOSShiftStore();
 const { canCreateCustomer } = usePOSPermissions();
 const { showSuccess, showError } = useToast();
 
@@ -643,9 +648,56 @@ const posProfileResource = createResource({
 // Dialog Lifecycle
 // =============================================================================
 
+// The form's lists and defaults, kept from the last online opening for use with no connection
+const formCacheKey = () => `pos_next_customer_form_${props.posProfile || ""}`;
+
+function saveFormCache() {
+	try {
+		localStorage.setItem(
+			formCacheKey(),
+			JSON.stringify({
+				settings: sellingSettingsResource.data || {},
+				customerGroups: customerGroups.value,
+				territories: territories.value,
+				governorates: governorates.value,
+				countryCode: selectedCountryCode.value,
+				hasPermission: hasPermission.value,
+			})
+		);
+	} catch (err) {
+		log.debug("Could not keep the customer form for offline use", err);
+	}
+}
+
+function loadFormCache() {
+	let saved = {};
+	try {
+		saved = JSON.parse(localStorage.getItem(formCacheKey()) || "{}") || {};
+	} catch (err) {
+		saved = {};
+	}
+	customerGroups.value = saved.customerGroups || [];
+	territories.value = saved.territories || [];
+	governorates.value = saved.governorates || [];
+	hasPermission.value = saved.hasPermission !== false;
+	if (!isEditMode.value) {
+		const settings = saved.settings || {};
+		customerData.value.customer_group = pickDefault(settings.customer_group, customerGroups.value);
+		customerData.value.territory = pickDefault(settings.territory, territories.value, (list) =>
+			list.find((n) => n === "All Territories")
+		);
+	}
+	if (!selectedCountryCode.value) selectedCountryCode.value = saved.countryCode || "+91";
+}
+
 const loadDialogData = async () => {
 	// Lazy load countries (non-blocking)
 	countriesStore.loadCountries();
+
+	if (isOffline()) {
+		loadFormCache();
+		return;
+	}
 
 	await sellingSettingsResource.reload();
 
@@ -674,6 +726,7 @@ const loadDialogData = async () => {
 	} else {
 		selectedCountryCode.value = "+20";
 	}
+	saveFormCache();
 };
 
 const checkPermissions = async () => {
@@ -695,10 +748,50 @@ const handleCreate = async () => {
 	if (!phoneNumber.value) {
 		return showError(__("Mobile Number is required"));
 	}
+	if (isOffline()) {
+		await createOffline();
+		return;
+	}
 	if (isEditMode.value) {
 		await updateCustomerResource.submit();
 	} else {
 		await createCustomerResource.submit();
+	}
+};
+
+/**
+ * No connection: the customer is kept on this counter and made on the server before the bills
+ * that use it sync. A customer already saved with the same mobile number is used instead.
+ */
+const createOffline = async () => {
+	if (isEditMode.value) {
+		return showError(__("Changing a customer needs a connection"));
+	}
+	updateMobileNumber();
+	const mobile = customerData.value.mobile_no;
+	try {
+		const same = mobile ? await db.customers.where("mobile_no").equals(mobile).first() : null;
+		if (same) {
+			showSuccess(__("{0} already has this mobile number, picked them", [same.customer_name]));
+			emit("customer-created", same);
+			show.value = false;
+			return;
+		}
+		const created = await addOfflineCustomer({
+			...customerData.value,
+			pos_profile: props.posProfile,
+			company: shiftStore.profileCompany || null,
+		});
+		showSuccess(
+			__("Customer {0} added offline. It is saved when the counter connects.", [
+				created.customer_name,
+			])
+		);
+		emit("customer-created", created);
+		show.value = false;
+	} catch (err) {
+		log.error("Could not add the customer offline", err);
+		showError(__("Could not add the customer offline"));
 	}
 };
 

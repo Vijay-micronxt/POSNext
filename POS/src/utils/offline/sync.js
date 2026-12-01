@@ -5,6 +5,7 @@ import { db } from "./db";
 import { offlineState } from "./offlineState";
 import { removeOfflineReceiptPayload } from "./offlineReceiptCache";
 import { generateOfflineId } from "./uuid";
+import { syncOfflineCustomers } from "./counterData";
 
 // Re-export for backwards compatibility
 export { generateOfflineId };
@@ -30,6 +31,14 @@ const DUPLICATE_ERROR_PATTERNS = ["DUPLICATE_OFFLINE_INVOICE", "already been syn
 
 // Temporary error patterns that should trigger a retry after delay
 const SYNC_IN_PROGRESS_PATTERNS = ["SYNC_IN_PROGRESS", "currently being processed"];
+
+// Database lock clashes (two requests numbering documents at the same moment): retry shortly
+const TRANSIENT_DB_PATTERNS = [
+	"QueryDeadlockError",
+	"Record has changed since last read",
+	"Deadlock found",
+	"Lock wait timeout",
+];
 
 // ============================================================================
 // SERVER CONNECTIVITY
@@ -214,6 +223,18 @@ const isSyncInProgressError = (error) => {
 };
 
 /**
+ * Check if an error is a database lock clash that goes away on retry
+ * @param {Error|Object} error - Error to check
+ * @returns {boolean}
+ */
+const isTransientDbError = (error) => {
+	const text = [error?.exc_type, error?.message, error?.exc, ...(error?.messages || [])]
+		.filter(Boolean)
+		.join(" ");
+	return TRANSIENT_DB_PATTERNS.some((pattern) => text.includes(pattern));
+};
+
+/**
  * Wait for a specified duration
  * @param {number} ms - Milliseconds to wait
  * @returns {Promise<void>}
@@ -247,14 +268,29 @@ const markInvoiceSynced = async (id, serverInvoice, offlineId) => {
  */
 const handleSyncFailure = async (invoice, errorMessage) => {
 	const newRetryCount = (invoice.retry_count || 0) + 1;
-	const updates = { retry_count: newRetryCount };
+	// The reason is kept from the first failure, so the cashier sees why the bill is stuck
+	const updates = { retry_count: newRetryCount, error: errorMessage };
 
 	if (newRetryCount >= SYNC_CONFIG.MAX_RETRY_COUNT) {
 		updates.sync_failed = true;
-		updates.error = errorMessage;
 	}
 
 	await db.invoice_queue.update(invoice.id, updates);
+};
+
+/**
+ * Server reason for a failed sync as plain text (one line per message).
+ * @param {Error|Object} error - Error from frappe-ui call
+ * @returns {string}
+ */
+const syncErrorText = (error) => {
+	const raw = error?.messages?.length
+		? error.messages.join("\n")
+		: error?.message || String(error || "");
+	return raw
+		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<[^>]*>/g, "")
+		.trim();
 };
 
 /**
@@ -351,6 +387,13 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 			return syncInvoiceToServer(invoice, retryCount + 1);
 		}
 
+		// Lock clash with another request (e.g. the RFID tray opening its basket at reconnect)
+		if (isTransientDbError(error) && retryCount < MAX_IN_PROGRESS_RETRIES) {
+			log.debug("Database busy, retrying invoice sync", { id: invoice.id, retry: retryCount + 1 });
+			await sleep(IN_PROGRESS_WAIT_MS * (retryCount + 1));
+			return syncInvoiceToServer(invoice, retryCount + 1);
+		}
+
 		// Re-throw other errors
 		throw error;
 	}
@@ -370,6 +413,8 @@ export const syncOfflineInvoices = async () => {
 	}
 
 	return await syncMutex.withLock(async () => {
+		// Customers added offline first: their bills need the real customer
+		await syncOfflineCustomers();
 		const pendingInvoices = await getOfflineInvoices();
 
 		if (!pendingInvoices.length) {
@@ -413,7 +458,7 @@ export const syncOfflineInvoices = async () => {
 					error,
 				});
 
-				await handleSyncFailure(invoice, error.message);
+				await handleSyncFailure(invoice, syncErrorText(error));
 				result.failed++;
 			}
 		}

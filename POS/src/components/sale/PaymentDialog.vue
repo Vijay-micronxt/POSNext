@@ -2217,6 +2217,7 @@ import {
 } from "@/utils/currency";
 import { getPaymentIcon } from "@/utils/payment";
 import { offlineWorker } from "@/utils/offline/workerClient";
+import { offlineCustomerCredit } from "@/utils/offline/counterData";
 import { logger } from "@/utils/logger";
 import { Dialog, createResource, call } from "frappe-ui";
 import { computed, ref, watch, nextTick } from "vue";
@@ -2565,6 +2566,29 @@ const customerBalanceResource = createResource({
 		loadingCredit.value = false;
 	},
 });
+
+/**
+ * Balance and credit sources of the customer. With no connection they come from the list the
+ * counter saved, less what bills waiting to sync already used (checked again at sync).
+ */
+async function loadCustomerCredit() {
+	const customerName = props.customer?.name || props.customer;
+	if (!props.isOffline) {
+		await Promise.all([customerBalanceResource.fetch(), customerCreditResource.fetch()]);
+		return;
+	}
+	try {
+		const saved = await offlineCustomerCredit(props.posProfile, customerName);
+		customerBalance.value = saved.balance;
+		customerCredit.value = saved.credit;
+	} catch (error) {
+		log.error("[PaymentDialog] Could not read saved customer credit:", error);
+		customerBalance.value = { total_outstanding: 0, total_credit: 0, net_balance: 0 };
+		customerCredit.value = [];
+	} finally {
+		loadingCredit.value = false;
+	}
+}
 
 // Wallet resource
 const walletInfoResource = createResource({
@@ -3198,8 +3222,7 @@ watch(
 		const creditEnabled = allowCreditSale || allowCustomerCreditPayment;
 		if (creditEnabled && customer && company) {
 			log.debug("[PaymentDialog] Pre-fetching customer balance for:", customer);
-			customerBalanceResource.fetch();
-			customerCreditResource.fetch();
+			loadCustomerCredit().catch(() => {});
 		}
 	},
 	{ immediate: true }
@@ -3224,7 +3247,7 @@ watch(show, (newVal) => {
 		// any redemptions made by other cashiers since the last open.
 		const creditEnabled = props.allowCreditSale || props.allowCustomerCreditPayment;
 		if (creditEnabled && props.customer && props.company) {
-			Promise.all([customerBalanceResource.fetch(), customerCreditResource.fetch()])
+			loadCustomerCredit()
 				.then(autoApplyCustomerCredit)
 				.catch(() => {});
 		}
