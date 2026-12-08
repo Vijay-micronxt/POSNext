@@ -69,6 +69,7 @@
   "search_limit",
   "column_break_advanced",
   "allow_submissions_in_background_job",
+  "bulk_offline_sync",
   "allow_delete_offline_invoice",
   "allow_change_posting_date",
   "section_break_misc",
@@ -527,6 +528,13 @@
   },
   {
    "default": "0",
+   "description": "When a counter comes back online with many bills, send them to the server in packets and let the server save them in the background. The shift can be closed meanwhile.",
+   "fieldname": "bulk_offline_sync",
+   "fieldtype": "Check",
+   "label": "Send Offline Bills in Bulk"
+  },
+  {
+   "default": "0",
    "description": "Delete offline saved invoices",
    "fieldname": "allow_delete_offline_invoice",
    "fieldtype": "Check",
@@ -594,7 +602,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-04 12:00:00.000000",
+ "modified": "2026-12-07 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "POS Next",
  "name": "POS Settings",

@@ -4,6 +4,8 @@
 from __future__ import unicode_literals
 
 import json
+import re
+from datetime import timedelta
 from functools import lru_cache
 
 import frappe
@@ -58,6 +60,11 @@ except Exception:  # pragma: no cover - ERPNext not installed in some environmen
 # ==========================================
 # Helper Functions
 # ==========================================
+
+
+# Offline returns: how far back, and how many bills, the counter keeps for returns with no connection
+OFFLINE_RETURN_DAYS = 30
+OFFLINE_RETURN_MAX_BILLS = 3000
 
 
 def calculate_price_list_rate(item_rate, discount_pct, current_price_list_rate):
@@ -701,9 +708,33 @@ def validate_return_items(original_invoice_name, return_items, doctype="Sales In
 # ==========================================
 
 
+BILL_TURN_WAIT_SECONDS = 30
+
+
+def bill_lock_name():
+	return f"pos_next_bill:{frappe.conf.db_name}"[:64]
+
+
+def _wait_for_turn(method):
+	"""Save POS bills of a site one after the other.
+
+	They queue for the next bill number anyway. But a request that was already reading when another
+	one took a number is refused by MariaDB 11.6+ ("Record has changed since last read in table
+	'tabSeries'"), so a counter sending its offline bills made every other counter's bills fail.
+	The lock belongs to the database connection: it goes when the request ends, after its commit."""
+	request = getattr(frappe.local, "request", None)
+	if not request or not request.path.endswith(f"pos_next.api.invoices.{method}"):
+		return  # called from other code: its transaction is not ours to restart
+	if frappe.db.db_type != "mariadb":
+		return
+	frappe.db.sql("select get_lock(%s, %s)", (bill_lock_name(), BILL_TURN_WAIT_SECONDS))
+	frappe.db.rollback()  # nothing is written yet: read what the one before saved
+
+
 @frappe.whitelist()
 def update_invoice(data):
 	"""Create or update invoice draft (Step 1)."""
+	_wait_for_turn("update_invoice")
 	try:
 		data = json.loads(data) if isinstance(data, str) else data
 		data = _strip_server_managed_fields(data)
@@ -926,7 +957,9 @@ def update_invoice(data):
 		# Set invoice flags BEFORE calculations
 		if doctype == "Sales Invoice":
 			invoice_doc.is_pos = 1
-			invoice_doc.update_stock = 1
+			# A return of a bill whose stock went out on a Delivery Note returns money only;
+			# the stock comes back on a Delivery Note return (see _return_delivered_stock)
+			invoice_doc.update_stock = 0 if _link_delivered_rows(invoice_doc) else 1
 			if pos_profile_doc and pos_profile_doc.warehouse:
 				invoice_doc.set_warehouse = pos_profile_doc.warehouse
 
@@ -1116,14 +1149,16 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 	    - invoice_data (dict): Existing invoice data if already_synced
 	    - sync_record_name (str): Name of the sync record for this attempt
 	"""
-	# Acquire row-level lock to prevent race conditions
+	# Plain read first: locking a row that is not there locks the gap around it, and two counters
+	# inserting their own ids into the same gap deadlock. The unique index settles a real race below.
+	fields = ["name", "sales_invoice", "status", "modified"]
 	existing_sync = frappe.db.get_value(
-		"Offline Invoice Sync",
-		{"offline_id": offline_id},
-		["name", "sales_invoice", "status", "modified"],
-		as_dict=True,
-		for_update=True,
+		"Offline Invoice Sync", {"offline_id": offline_id}, fields, as_dict=True
 	)
+	if existing_sync:
+		existing_sync = frappe.db.get_value(
+			"Offline Invoice Sync", existing_sync.name, fields, as_dict=True, for_update=True
+		)
 
 	if existing_sync:
 		sync_status = existing_sync.get("status")
@@ -1166,6 +1201,11 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 							"offline_id": offline_id,
 						},
 					}
+				if existing_invoice.docstatus == 2:
+					# Sent again after someone cancelled it: a manager decides, it is not made anew
+					frappe.throw(
+						_("This bill was saved as {0} and then cancelled.").format(existing_invoice.name)
+					)
 
 			# Synced record points to deleted/invalid invoice - allow retry
 			return _reuse_sync_record(sync_record_name)
@@ -1186,13 +1226,50 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 			}
 		)
 		pending_sync.flags.ignore_permissions = True
+		# a customer added offline is made later in this request
+		pending_sync.flags.ignore_links = True
 		pending_sync.insert()
 
 		return {"already_synced": False, "sync_record_name": pending_sync.name}
-	except frappe.DuplicateEntryError:
-		# Race condition: another request just created the record
-		# Retry the check to get the new record
-		return _ensure_offline_uniqueness(offline_id, pos_profile, customer)
+	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
+		# The same bill came in twice at once and the other request saved it first (the insert waits
+		# for it). Nothing of this request is kept: start from fresh data and give that bill back.
+		frappe.db.rollback()
+		frappe.clear_messages()
+		if frappe.db.exists("Offline Invoice Sync", {"offline_id": offline_id, "status": "Synced"}):
+			return _ensure_offline_uniqueness(offline_id, pos_profile, customer)
+		frappe.throw(
+			_("This invoice is currently being processed. Please wait."),
+			exc=frappe.ValidationError,
+			title="SYNC_IN_PROGRESS",
+		)
+
+
+def _apply_offline_bill_date(invoice):
+	"""A bill made offline on an earlier day keeps that day, not the day the counter got its connection back.
+
+	`offline_age_ms` is how long ago the counter saved the bill, so a wrong clock on the counter does
+	not matter. A bill of today keeps the sync time: backdating by hours would only add stock reposts."""
+	age_ms = flt(invoice.pop("offline_age_ms", 0))
+	if age_ms <= 0:
+		return
+	now = frappe.utils.now_datetime()
+	made_at = now - timedelta(milliseconds=age_ms)
+	if made_at.date() >= now.date():
+		return
+	shift = invoice.get("posa_pos_opening_shift")
+	opened = frappe.db.get_value("POS Opening Shift", shift, "period_start_date") if shift else None
+	if not opened or made_at < opened:
+		return  # older than its own shift: the counter's clock jumped in between
+	if invoice.get("return_against"):
+		sold = frappe.db.get_value(
+			DOCTYPE_SALES_INVOICE, invoice["return_against"], ["posting_date", "posting_time"], as_dict=True
+		)
+		if sold and made_at < frappe.utils.get_datetime(f"{sold.posting_date} {sold.posting_time}"):
+			return
+	invoice["set_posting_time"] = 1
+	invoice["posting_date"] = str(made_at.date())
+	invoice["posting_time"] = made_at.strftime("%H:%M:%S")
 
 
 def _complete_offline_sync(sync_record_name, invoice_name):
@@ -1206,18 +1283,12 @@ def _complete_offline_sync(sync_record_name, invoice_name):
 	if not sync_record_name:
 		return
 
-	try:
-		sync_doc = frappe.get_doc("Offline Invoice Sync", sync_record_name)
-		sync_doc.sales_invoice = invoice_name
-		sync_doc.status = "Synced"
-		sync_doc.synced_at = frappe.utils.now_datetime()
-		sync_doc.flags.ignore_permissions = True
-		sync_doc.save()
-	except Exception as error:
-		frappe.log_error(
-			title="Offline Sync Completion Error",
-			message=f"Failed to complete sync record {sync_record_name} for invoice {invoice_name}: {error!s}",
-		)
+	# Not caught: a bill saved without its record could be made a second time
+	frappe.db.set_value(
+		"Offline Invoice Sync",
+		sync_record_name,
+		{"sales_invoice": invoice_name, "status": "Synced", "synced_at": frappe.utils.now_datetime()},
+	)
 
 
 def _cleanup_failed_sync(sync_record_name):
@@ -1288,6 +1359,7 @@ def check_offline_invoice_synced(offline_id):
 @frappe.whitelist()
 def submit_invoice(invoice=None, data=None):
 	"""Submit the invoice (Step 2)."""
+	_wait_for_turn("submit_invoice")
 	# Handle different calling conventions
 	if invoice is None:
 		if data:
@@ -1344,6 +1416,8 @@ def submit_invoice(invoice=None, data=None):
 	# update to "synced" after successful submission.
 	# ========================================================================
 	offline_id = invoice.get("offline_id") or data.get("offline_id")
+	# The cart was changed after an earlier try to save it under the same id
+	cart_changed = cint(invoice.pop("cart_changed", 0) or data.get("cart_changed"))
 	sync_record_name = None
 
 	if offline_id:
@@ -1352,6 +1426,17 @@ def submit_invoice(invoice=None, data=None):
 		)
 
 		if dedup_result and dedup_result.get("already_synced"):
+			saved = dedup_result.get("invoice_data", {})
+			if cart_changed:
+				frappe.throw(
+					_(
+						"This bill was already saved as {0} ({1}) before it was changed. Clear it and bill only what is not on {0}."
+					).format(saved.get("name"), frappe.utils.fmt_money(saved.get("grand_total"))),
+					title=_("Bill already saved"),
+				)
+			from pos_next.api.offline_bills import mark_done
+
+			mark_done(offline_id, saved.get("name"))
 			# Invoice was already synced - return the existing invoice details
 			return dedup_result.get("invoice_data", {})
 
@@ -1362,6 +1447,19 @@ def submit_invoice(invoice=None, data=None):
 	invoice_submitted = False
 
 	try:
+		# Customer added at the counter while it was offline: find or make the real one first
+		from pos_next.api.customers import attach_offline_customer
+
+		attach_offline_customer(invoice)
+		_apply_offline_bill_date(invoice)
+
+		# Offline bill from an RFID counter: its tray reads become an RFID basket first
+		from pos_next.api.rfid import attach_offline_basket
+
+		attach_offline_basket(invoice)
+		# Offline bill: an exchange rides on the bill itself (online it comes in `data`)
+		offline_exchange = invoice.pop("exchange", None)
+
 		invoice_name = invoice.get("name")
 
 		# Get or create invoice
@@ -1382,8 +1480,9 @@ def submit_invoice(invoice=None, data=None):
 		frappe.flags.ignore_account_permission = True
 
 		# Ensure update_stock is set for Sales Invoice
+		delivered = _link_delivered_rows(invoice_doc) if doctype == "Sales Invoice" else []
 		if doctype == "Sales Invoice":
-			invoice_doc.update_stock = 1
+			invoice_doc.update_stock = 0 if delivered else 1
 
 		# For return invoices, set update_outstanding_for_self = 0
 		# This ensures the GL entry's against_voucher points to the original invoice,
@@ -1492,7 +1591,7 @@ def submit_invoice(invoice=None, data=None):
 			invoice_doc.flags.pos_next_redeemed_customer_credit = flt(redeemed_customer_credit)
 
 		# Exchange: clothes brought back without a bill pay (part of) this sale.
-		exchange = _parse_exchange(data.get("exchange"), invoice_doc, pos_profile)
+		exchange = _parse_exchange(data.get("exchange") or offline_exchange, invoice_doc, pos_profile)
 		if exchange and not invoice_doc.payments:
 			invoice_doc.flags.pos_next_redeemed_customer_credit = 1
 
@@ -1513,11 +1612,15 @@ def submit_invoice(invoice=None, data=None):
 		# Save before submit
 		invoice_doc.flags.ignore_permissions = True
 		frappe.flags.ignore_account_permission = True
-		invoice_doc.save()
+		# A whole day's bills in the background: submitting saves and checks it as well
+		if not frappe.flags.pos_next_offline_batch:
+			invoice_doc.save()
 
 		# Submit invoice
 		invoice_doc.submit()
 		invoice_submitted = True
+		if delivered:
+			_return_delivered_stock(invoice_doc, delivered)
 		# Handle wallet transaction reversal for returns
 		wallet_reversal_ok = False
 		if invoice_doc.get("is_return") and invoice_doc.get("return_against"):
@@ -1578,6 +1681,9 @@ def submit_invoice(invoice=None, data=None):
 		# Complete the offline sync record
 		if sync_record_name:
 			_complete_offline_sync(sync_record_name, invoice_doc.name)
+			from pos_next.api.offline_bills import mark_done
+
+			mark_done(offline_id, invoice_doc.name)
 
 		# Handle credit redemption after successful submission
 		if redeemed_customer_credit and customer_credit_dict:
@@ -1652,6 +1758,73 @@ def submit_invoice(invoice=None, data=None):
 			_cleanup_failed_sync(sync_record_name)
 
 
+def _link_delivered_rows(invoice_doc):
+	"""Return of a bill whose pieces went out on a Delivery Note (e.g. pieces kept from goods given on
+	approval; the bill has update_stock off). Puts the Delivery Note row on each returned row and returns
+	[(delivery_note, dn_detail, qty)], or [] for any other bill."""
+	if not cint(invoice_doc.get("is_return")) or not invoice_doc.get("return_against"):
+		return []
+	if cint(frappe.db.get_value(DOCTYPE_SALES_INVOICE, invoice_doc.return_against, "update_stock")):
+		return []
+	original = {
+		r.name: r
+		for r in frappe.get_all(
+			"Sales Invoice Item",
+			{"parent": invoice_doc.return_against},
+			["name", "delivery_note", "dn_detail"],
+		)
+	}
+	out = []
+	for row in invoice_doc.items:
+		src = original.get(row.get("sales_invoice_item"))
+		if not src or not src.delivery_note or not src.dn_detail:
+			continue
+		row.delivery_note = src.delivery_note
+		row.dn_detail = src.dn_detail
+		out.append((src.delivery_note, src.dn_detail, abs(flt(row.qty))))
+	return out
+
+
+def _return_delivered_stock(return_doc, delivered):
+	"""Bring the returned pieces back into stock on a return of their Delivery Note. Nothing is billed on
+	it (the credit note is the bill side), so it is closed."""
+	from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_return
+
+	by_note = {}
+	for note, detail, qty in delivered:
+		by_note.setdefault(note, {})
+		by_note[note][detail] = by_note[note].get(detail, 0) + qty
+	for note, back in by_note.items():
+		ret = make_sales_return(note)
+		ret.items = [r for r in ret.items if r.dn_detail in back]
+		if not ret.items:
+			frappe.throw(_("The pieces of {0} on {1} were already returned.").format(return_doc.name, note))
+		original = {r.name: r for r in frappe.get_doc("Delivery Note", note).items}
+		for r in ret.items:
+			qty = back[r.dn_detail]
+			r.qty = -qty
+			r.stock_qty = -qty * flt(r.conversion_factor or 1)
+			serials = [s for s in (original[r.dn_detail].serial_no or "").split("\n") if s.strip()]
+			if serials:
+				if len(serials) != qty:
+					frappe.throw(_("{0}: a row with serial numbers is returned whole ({1} pieces).").format(
+						r.item_name, len(serials)))
+				r.serial_no = "\n".join(serials)
+				r.use_serial_batch_fields = 1
+				r.serial_and_batch_bundle = None
+		if ret.meta.has_field("custom_rfid_basket"):
+			ret.custom_rfid_basket = None
+		if cint(return_doc.get("set_posting_time")):
+			ret.set_posting_time = 1
+			ret.posting_date = return_doc.posting_date
+			ret.posting_time = return_doc.posting_time
+		ret.calculate_taxes_and_totals()
+		ret.flags.ignore_permissions = True
+		ret.insert()
+		ret.submit()
+		ret.update_status("Closed")
+
+
 def _parse_exchange(exchange, invoice_doc, pos_profile):
 	"""Validate the clothes brought back for an exchange sale. Returns a dict or None."""
 	if not exchange:
@@ -1707,6 +1880,11 @@ def _make_exchange_return(sale_doc, exchange):
 		if reason
 		else _("Exchange on {0}").format(sale_doc.name),
 	}
+	if cint(sale_doc.get("set_posting_time")):
+		# sale made offline on an earlier day: the clothes came back that day too
+		return_data.update(
+			set_posting_time=1, posting_date=str(sale_doc.posting_date), posting_time=str(sale_doc.posting_time)
+		)
 	created = update_invoice(json.dumps(return_data))
 	return_doc = frappe.get_doc(DOCTYPE_SALES_INVOICE, created.get("name"))
 	return_doc.flags.ignore_permissions = True
@@ -1845,6 +2023,19 @@ def get_invoice(invoice_name):
 	return result
 
 
+def _bills_of_offline_receipt(term):
+	"""Invoices of a receipt printed offline: it shows OFF- and the start of the bill's offline id."""
+	code = cstr(term).strip().lower().removeprefix("pos_offline_").removeprefix("off-")
+	if not re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]*", code):
+		return []
+	return frappe.get_all(
+		"Offline Invoice Sync",
+		filters={"offline_id": ["like", f"pos_offline_{code}%"], "status": "Synced"},
+		pluck="sales_invoice",
+		limit=10,
+	)
+
+
 def _apply_invoice_search(query, si, search=None):
 	"""Narrow a Sales Invoice query by a free-text search.
 
@@ -1867,6 +2058,9 @@ def _apply_invoice_search(query, si, search=None):
 		).run(pluck=True)
 		if mobile_matches:
 			condition = condition | si.customer.isin(mobile_matches)
+		receipt_matches = _bills_of_offline_receipt(search)
+		if receipt_matches:
+			condition = condition | si.name.isin(receipt_matches)
 		query = query.where(condition)
 
 	return query
@@ -2530,6 +2724,57 @@ def _remap_foreign_payment_modes(payments_data, current_profile, original_profil
 	return payments_data
 
 
+def _return_item_values(item, original_row, original_qty, returned_qty, item_tax_map, tax_inclusive, precision):
+	"""What can still be returned of one sold row and at what refund rate. None when nothing is left."""
+	remaining_qty = original_qty - returned_qty
+	if remaining_qty <= 0:
+		return None
+
+	# Get rate breakdown for display
+	price_list_rate = flt(item.get("price_list_rate") or item.get("rate"), precision)
+	net_rate = flt(item.get("net_rate") or item.get("rate"), precision)
+	tax_per_unit = (
+		flt(item_tax_map.get(item.get("item_code"), 0) / original_qty, precision) if original_qty else 0
+	)
+
+	# For inclusive taxes, use the original rate (already includes tax) to prevent
+	# ERPNext from back-calculating and double-reducing the tax.
+	# For exclusive taxes, use net_rate as before.
+	if tax_inclusive:
+		item_rate = flt(item.get("rate"), precision)
+		# rate is before the bill-level discount (Additional Discount on the whole cart).
+		# Take this row's share of it off, or a 5% cart discount is refunded at full price.
+		# distributed_discount_amount is this row's share on the ex-tax amount, so scale the
+		# tax-inclusive rate by the same ratio.
+		if original_row and flt(original_row.distributed_discount_amount) > 0:
+			net_amount = flt(original_row.net_amount)
+			before_discount = net_amount + flt(original_row.distributed_discount_amount)
+			if before_discount > 0:
+				item_rate = flt(flt(original_row.rate) * net_amount / before_discount, precision)
+		rate_with_tax = item_rate
+		# Both price_list_rate and rate are tax-inclusive, so discount is their difference
+		discount_per_unit = flt(price_list_rate - item_rate, precision)
+	else:
+		item_rate = net_rate
+		rate_with_tax = flt(net_rate + tax_per_unit, precision)
+		discount_per_unit = flt(price_list_rate - net_rate, precision)
+
+	return {
+		**item,
+		"original_qty": original_qty,
+		"already_returned": original_qty - remaining_qty,
+		"remaining_qty": remaining_qty,
+		"qty": -remaining_qty,
+		"price_list_rate": price_list_rate,
+		"rate": item_rate,
+		"discount_per_unit": discount_per_unit,
+		"amount": flt(item_rate * -remaining_qty, precision),
+		"tax_per_unit": tax_per_unit,
+		"rate_with_tax": rate_with_tax,
+		"tax_included_in_rate": tax_inclusive,
+	}
+
+
 @frappe.whitelist()
 def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 	"""Prepare a return invoice using ERPNext's make_sales_return.
@@ -2716,55 +2961,8 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 		"""Process single item for return, returns None if not returnable."""
 		item_ref = item.get("sales_invoice_item") or item.get("item_code")
 		original_qty = original_qty_map.get(item.get("sales_invoice_item")) or abs(flt(item.get("qty", 0)))
-		remaining_qty = original_qty - returned_qty_map.get(item_ref, 0)
-
-		if remaining_qty <= 0:
-			return None
-
-		# Get rate breakdown for display
-		price_list_rate = flt(item.get("price_list_rate") or item.get("rate"), precision)
-		net_rate = flt(item.get("net_rate") or item.get("rate"), precision)
-		tax_per_unit = (
-			flt(item_tax_map.get(item.get("item_code"), 0) / original_qty, precision) if original_qty else 0
-		)
-
-		# For inclusive taxes, use the original rate (already includes tax) to prevent
-		# ERPNext from back-calculating and double-reducing the tax.
-		# For exclusive taxes, use net_rate as before.
-		if tax_inclusive:
-			item_rate = flt(item.get("rate"), precision)
-			# rate is before the bill-level discount (Additional Discount on the whole cart).
-			# Take this row's share of it off, or a 5% cart discount is refunded at full price.
-			# distributed_discount_amount is this row's share on the ex-tax amount, so scale the
-			# tax-inclusive rate by the same ratio.
-			original_row = original_rows.get(item.get("sales_invoice_item"))
-			if original_row and flt(original_row.distributed_discount_amount) > 0:
-				net_amount = flt(original_row.net_amount)
-				before_discount = net_amount + flt(original_row.distributed_discount_amount)
-				if before_discount > 0:
-					item_rate = flt(flt(original_row.rate) * net_amount / before_discount, precision)
-			rate_with_tax = item_rate
-			# Both price_list_rate and rate are tax-inclusive, so discount is their difference
-			discount_per_unit = flt(price_list_rate - item_rate, precision)
-		else:
-			item_rate = net_rate
-			rate_with_tax = flt(net_rate + tax_per_unit, precision)
-			discount_per_unit = flt(price_list_rate - net_rate, precision)
-
-		return {
-			**item,
-			"original_qty": original_qty,
-			"already_returned": original_qty - remaining_qty,
-			"remaining_qty": remaining_qty,
-			"qty": -remaining_qty,
-			"price_list_rate": price_list_rate,
-			"rate": item_rate,
-			"discount_per_unit": discount_per_unit,
-			"amount": flt(item_rate * -remaining_qty, precision),
-			"tax_per_unit": tax_per_unit,
-			"rate_with_tax": rate_with_tax,
-			"tax_included_in_rate": tax_inclusive,
-		}
+		return _return_item_values(item, original_rows.get(item.get("sales_invoice_item")), original_qty,
+			returned_qty_map.get(item_ref, 0), item_tax_map, tax_inclusive, precision)
 
 	return_dict["items"] = [
 		processed
@@ -2777,6 +2975,137 @@ def prepare_return_invoice(invoice_name, pos_opening_shift=None):
 		frappe.throw(_("All items from this invoice have already been returned"))
 
 	return return_dict
+
+
+@frappe.whitelist()
+def get_offline_return_pack(pos_profile, pos_opening_shift=None, days=None):
+	"""Recent bills the counter can take returns against while it has no connection.
+
+	Same figures as prepare_return_invoice (what is left to return, refund rate per unit, payments
+	remapped to this counter), for every POS bill of the company in the last `days` days (the
+	return validity period when one is set, else OFFLINE_RETURN_DAYS). The return is checked again
+	when it syncs."""
+	from frappe.query_builder.functions import Abs, Coalesce, Sum
+	from frappe.utils import add_days, getdate, now_datetime
+
+	company = frappe.db.get_value("POS Profile", pos_profile, "company")
+	validity = cint(frappe.db.get_value(DOCTYPE_POS_SETTINGS, {"pos_profile": pos_profile}, "return_validity_days"))
+	days = cint(days) or OFFLINE_RETURN_DAYS
+	if validity > 0:
+		days = min(days, validity)
+	out = {"built_at": str(now_datetime()), "days": days, "invoices": {}}
+	if not company:
+		return out
+
+	si = frappe.qb.DocType("Sales Invoice")
+	headers = (
+		frappe.qb.from_(si)
+		.select(si.name, si.customer, si.customer_name, si.contact_mobile, si.posting_date, si.grand_total,
+			si.paid_amount, si.outstanding_amount, si.status, si.pos_profile, si.net_total,
+			si.total_taxes_and_charges, si.company)
+		.where((si.docstatus == 1) & (si.is_return == 0) & (si.is_pos == 1) & (si.company == company)
+			& (si.posting_date >= add_days(getdate(), -days)))
+		.orderby(si.posting_date, order=frappe.qb.desc)
+		.orderby(si.creation, order=frappe.qb.desc)
+		.limit(OFFLINE_RETURN_MAX_BILLS)
+	).run(as_dict=True)
+	if not headers:
+		return out
+	names = [h.name for h in headers]
+	offline_ids = dict(
+		frappe.get_all("Offline Invoice Sync", {"sales_invoice": ["in", names], "status": "Synced"},
+			["sales_invoice", "offline_id"], as_list=True)
+	)
+
+	def by_parent(rows):
+		grouped = {}
+		for row in rows:
+			grouped.setdefault(row.parent, []).append(row)
+		return grouped
+
+	items = by_parent(frappe.get_all("Sales Invoice Item", {"parent": ["in", names]},
+		["name", "parent", "idx", "item_code", "item_name", "qty", "rate", "net_rate", "price_list_rate",
+			"net_amount", "distributed_discount_amount", "warehouse", "uom", "stock_uom", "conversion_factor"],
+		order_by="idx asc"))
+	taxes = by_parent(frappe.get_all("Sales Taxes and Charges",
+		{"parent": ["in", names], "parenttype": DOCTYPE_SALES_INVOICE},
+		["parent", "charge_type", "included_in_print_rate", "item_wise_tax_detail"]))
+	payments = by_parent(frappe.get_all("Sales Invoice Payment",
+		{"parent": ["in", names], "parenttype": DOCTYPE_SALES_INVOICE},
+		["parent", "mode_of_payment", "amount", "base_amount", "account"]))
+	team = by_parent(frappe.get_all("Sales Team", {"parent": ["in", names], "parenttype": DOCTYPE_SALES_INVOICE},
+		["parent", "sales_person", "allocated_percentage"]))
+
+	ret_si = frappe.qb.DocType("Sales Invoice")
+	ret_item = frappe.qb.DocType("Sales Invoice Item")
+	returned = {}
+	for row in (
+		frappe.qb.from_(ret_si)
+		.inner_join(ret_item)
+		.on(ret_item.parent == ret_si.name)
+		.select(ret_si.return_against, Coalesce(ret_item.sales_invoice_item, ret_item.item_code).as_("key_field"),
+			Sum(Abs(ret_item.qty)).as_("returned_qty"))
+		.where(ret_si.return_against.isin(names) & (ret_si.docstatus == 1) & (ret_si.is_return == 1))
+		.groupby(ret_si.return_against, Coalesce(ret_item.sales_invoice_item, ret_item.item_code))
+	).run(as_dict=True):
+		returned.setdefault(row.return_against, {})[row.key_field] = flt(row.returned_qty)
+
+	current_profile = None
+	if pos_opening_shift:
+		current_profile = frappe.db.get_value("POS Opening Shift", pos_opening_shift, "pos_profile")
+	current_profile = current_profile or pos_profile
+	precision = cint(frappe.get_cached_value("System Settings", None, "currency_precision")) or 2
+
+	for h in headers:
+		bill_taxes = taxes.get(h.name, [])
+		item_tax_map = _build_item_tax_map(bill_taxes)
+		applicable = [t for t in bill_taxes if t.charge_type != "Actual"]
+		tax_inclusive = bool(applicable) and all(t.included_in_print_rate for t in applicable)
+		done = returned.get(h.name, {})
+		rows = []
+		for row in items.get(h.name, []):
+			base = {
+				"item_code": row.item_code,
+				"item_name": row.item_name,
+				"rate": row.rate,
+				"net_rate": row.net_rate,
+				"price_list_rate": row.price_list_rate,
+				"warehouse": row.warehouse,
+				"uom": row.uom,
+				"stock_uom": row.stock_uom,
+				"conversion_factor": row.conversion_factor,
+				"sales_invoice_item": row.name,
+			}
+			values = _return_item_values(base, row, abs(flt(row.qty)), done.get(row.name, 0), item_tax_map,
+				tax_inclusive, precision)
+			if values:
+				rows.append(values)
+		if not rows:
+			continue
+		bill_payments = [frappe._dict({k: p[k] for k in ("mode_of_payment", "amount", "base_amount", "account")})
+			for p in payments.get(h.name, [])]
+		bill_payments = _remap_foreign_payment_modes(bill_payments, current_profile, h.pos_profile)
+		out["invoices"][h.name] = {
+			"name": h.name,
+			"offline_id": offline_ids.get(h.name),
+			"customer": h.customer,
+			"customer_name": h.customer_name,
+			"contact_mobile": h.contact_mobile,
+			"posting_date": str(h.posting_date),
+			"grand_total": h.grand_total,
+			"paid_amount": h.paid_amount,
+			"outstanding_amount": h.outstanding_amount,
+			"status": h.status,
+			"company": h.company,
+			"pos_profile": h.pos_profile,
+			"net_total": h.net_total,
+			"total_taxes_and_charges": h.total_taxes_and_charges,
+			"payments": bill_payments,
+			"sales_team": [{"sales_person": t.sales_person, "allocated_percentage": t.allocated_percentage}
+				for t in team.get(h.name, [])],
+			"items": rows,
+		}
+	return out
 
 
 @frappe.whitelist()

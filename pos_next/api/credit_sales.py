@@ -754,3 +754,86 @@ def get_credit_invoices(pos_profile, limit=100):
 	)
 
 	return invoices
+
+
+@frappe.whitelist()
+def get_offline_credit_pack(pos_profile):
+	"""Balances the counter needs to take credit sales and customer credit with no connection.
+
+	Per customer with anything owed or held as credit: the same balance as get_customer_balance,
+	the credit sources of get_available_credit, and the credit limit. Checked again at sync."""
+	from frappe.query_builder.functions import Coalesce, Sum
+	from frappe.utils import now_datetime
+
+	out = {"built_at": str(now_datetime()), "customers": {}}
+	company = frappe.db.get_value("POS Profile", pos_profile, "company")
+	settings = frappe.db.get_value("POS Settings", {"pos_profile": pos_profile},
+		["allow_credit_sale", "allow_customer_credit_payment"], as_dict=True) or {}
+	if not company or not (cint(settings.get("allow_credit_sale")) or cint(settings.get("allow_customer_credit_payment"))):
+		return out
+
+	customers = out["customers"]
+
+	def entry(customer):
+		return customers.setdefault(customer, {"total_outstanding": 0.0, "total_credit": 0.0, "net_balance": 0.0,
+			"credit": [], "credit_limit": 0.0, "bypass_credit_limit": 0})
+
+	SalesInvoice = frappe.qb.DocType("Sales Invoice")
+	for row in (
+		frappe.qb.from_(SalesInvoice)
+		.select(SalesInvoice.customer, Coalesce(Sum(SalesInvoice.outstanding_amount), 0).as_("due"))
+		.where((SalesInvoice.docstatus == 1) & (SalesInvoice.company == company) & (SalesInvoice.is_return == 0)
+			& (SalesInvoice.outstanding_amount > 0))
+		.groupby(SalesInvoice.customer)
+	).run(as_dict=True):
+		entry(row.customer)["total_outstanding"] = flt(row.due)
+
+	for row in (
+		frappe.qb.from_(SalesInvoice)
+		.select(SalesInvoice.customer, SalesInvoice.name, SalesInvoice.outstanding_amount, SalesInvoice.posting_date,
+			SalesInvoice.grand_total, SalesInvoice.modified)
+		.where((SalesInvoice.outstanding_amount < 0) & (SalesInvoice.docstatus == 1)
+			& (SalesInvoice.company == company) & ~_stale_return_condition(SalesInvoice))
+		.orderby(SalesInvoice.posting_date, order=frappe.qb.desc)
+	).run(as_dict=True):
+		credit = -flt(row.outstanding_amount)
+		e = entry(row.customer)
+		e["total_credit"] += credit
+		e["credit"].append({"type": "Invoice", "credit_origin": row.name, "total_credit": credit,
+			"available_credit": credit, "source_type": "Sales Return", "posting_date": str(row.posting_date),
+			"reference_amount": row.grand_total, "credit_to_redeem": 0, "modified": str(row.modified)})
+
+	# Advances count for redemption only, as in get_customer_balance (which reads invoices alone)
+	for row in frappe.get_all("Payment Entry",
+		filters={"unallocated_amount": [">", 0], "party_type": "Customer", "company": company, "docstatus": 1,
+			"payment_type": "Receive"},
+		fields=["party", "name", "unallocated_amount", "posting_date", "paid_amount", "mode_of_payment", "modified"],
+		order_by="posting_date desc"):
+		entry(row.party)["credit"].append({"type": "Advance", "credit_origin": row.name,
+			"total_credit": flt(row.unallocated_amount), "available_credit": flt(row.unallocated_amount),
+			"source_type": "Payment Entry", "posting_date": str(row.posting_date), "reference_amount": row.paid_amount,
+			"mode_of_payment": row.mode_of_payment, "credit_to_redeem": 0, "modified": str(row.modified)})
+
+	for row in frappe.get_all("Customer Credit Limit",
+		filters={"parenttype": "Customer", "company": company, "credit_limit": [">", 0]},
+		fields=["parent", "credit_limit", "bypass_credit_limit_check"]):
+		if row.parent in customers:
+			customers[row.parent]["credit_limit"] = flt(row.credit_limit)
+			customers[row.parent]["bypass_credit_limit"] = cint(row.bypass_credit_limit_check)
+		else:
+			out.setdefault("limits", {})[row.parent] = [flt(row.credit_limit), cint(row.bypass_credit_limit_check)]
+
+	# What ERPNext counts against the limit (unbilled orders and delivery notes too)
+	from erpnext.selling.doctype.customer.customer import get_customer_outstanding
+
+	for customer, e in customers.items():
+		if e["credit_limit"] > 0:
+			e["limit_outstanding"] = flt(get_customer_outstanding(customer, company,
+				ignore_outstanding_sales_order=bool(e["bypass_credit_limit"])))
+	for customer, (limit, bypass) in out.get("limits", {}).items():
+		out["limits"][customer] = [limit, bypass,
+			flt(get_customer_outstanding(customer, company, ignore_outstanding_sales_order=bool(bypass)))]
+
+	for e in customers.values():
+		e["net_balance"] = e["total_outstanding"] - e["total_credit"]
+	return out

@@ -671,6 +671,15 @@
 												"
 											/>
 											<CheckboxField
+												v-model="settings.bulk_offline_sync"
+												:label="__('Send Offline Bills in Bulk')"
+												:description="
+													__(
+														'Many offline bills are sent to the server in packets and saved there in the background. The shift can be closed meanwhile.'
+													)
+												"
+											/>
+											<CheckboxField
 												v-model="settings.round_up_payable"
 												:label="__('Round Up Payable')"
 												:description="
@@ -1208,6 +1217,7 @@ const settings = ref({
 	allow_user_to_edit_item_discount: 1,
 	allow_user_to_edit_rate: 0,
 	disable_rounded_total: 1,
+	bulk_offline_sync: 0,
 	round_up_payable: 0,
 	payable_rounding_step: "10",
 	allow_credit_sale: 0,

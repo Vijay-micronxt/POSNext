@@ -236,6 +236,7 @@ import { Button, Dialog, Input, createResource } from "frappe-ui";
 import { ref, watch } from "vue";
 import { useInvoice } from "@/composables/useInvoice";
 import { useToast } from "@/composables/useToast";
+import { isOffline } from "@/utils/offline";
 
 // Get calculateDiscountAmount helper from composable
 const { calculateDiscountAmount } = useInvoice();
@@ -334,7 +335,7 @@ watch(
 );
 
 async function loadGiftCards() {
-	if (!props.customer || !props.company) return;
+	if (!props.customer || !props.company || isOffline()) return;
 	try {
 		await giftCardsResource.reload();
 	} catch (error) {
@@ -358,6 +359,11 @@ function getCouponBaseAmount(coupon) {
 async function applyCoupon() {
 	if (!couponCode.value.trim()) {
 		errorMessage.value = __("Please enter a coupon code");
+		return;
+	}
+
+	if (isOffline()) {
+		errorMessage.value = __("A coupon is checked on the server, so it needs a connection.");
 		return;
 	}
 

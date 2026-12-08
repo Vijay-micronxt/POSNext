@@ -19,6 +19,8 @@ export {
 	getOfflineInvoices,
 	getOfflineInvoiceCount,
 	syncOfflineInvoices,
+	checkBillsOnServer,
+	countBillsOnlyHere,
 	deleteOfflineInvoice,
 	updateLocalStock,
 	getLocalStock,

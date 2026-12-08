@@ -1,9 +1,10 @@
 import { createResource } from "frappe-ui";
-import { computed, ref, toRaw } from "vue";
+import { computed, ref, toRaw, watch } from "vue";
 import { isOffline, getCachedItem } from "@/utils/offline";
 import { useSerialNumberStore } from "@/stores/serialNumber";
 import { CoalescingMutex } from "@/utils/mutex";
 import { logger } from "@/utils/logger";
+import { addUnconfirmed, createCheckoutId, isConnectionError, removeUnconfirmed, setBillBeingEdited, withTimeout } from "@/utils/checkoutId";
 import { roundCurrency, roundWhole } from "@/utils/currency";
 
 const log = logger.create("Invoice");
@@ -11,9 +12,12 @@ const log = logger.create("Invoice");
 // Shared mutex for invoice submission across all useInvoice instances
 // This prevents duplicate invoice creation from rapid clicks or concurrent submissions
 const submitMutex = new CoalescingMutex({
-	timeout: 60000,
+	timeout: 100000,
 	name: "InvoiceSubmit",
 });
+
+// Longest wait for the server's answer to a bill. Under submitMutex's own timeout for both steps.
+const ANSWER_TIMEOUT_MS = 45000;
 
 export function useInvoice() {
 	// Serial Number Store for returning serials when items are removed
@@ -46,6 +50,14 @@ export function useInvoice() {
 	// Extra header fields an optional module wants on the invoice (e.g. the RFID
 	// counter's basket). Merged into the payload; empty for a plain POS.
 	const invoiceExtras = ref({});
+	// The bill's id, the same on every try to save it (see checkoutId.js)
+	const checkout = createCheckoutId({ onEdit: setBillBeingEdited });
+	watch(
+		() => invoiceItems.value.length,
+		(count) => {
+			if (!count) checkout.reset();
+		}
+	);
 	// Exchange: clothes brought back without a bill that pay for this sale
 	// ({ customer, items, total, reason, refund_mode }). Settled on the server with the sale.
 	const exchange = ref(null);
@@ -1214,6 +1226,34 @@ export function useInvoice() {
 		return result?.data || result;
 	}
 
+	/** Everything that makes the cart this bill and no other. */
+	function checkoutContent() {
+		return [
+			customer.value?.name || customer.value || null,
+			invoiceItems.value.map((i) => [
+				i.item_code,
+				i.quantity,
+				i.uom,
+				i.rate,
+				i.serial_no || null,
+				i.batch_no || null,
+			]),
+			grandTotal.value,
+			payments.value.map((p) => [p.mode_of_payment, p.amount]),
+			exchange.value?.items?.map((i) => [i.item_code, i.qty, i.rate]) || null,
+		];
+	}
+
+	/** Id for this try to save the cart: { offline_id, retry, cart_changed } */
+	function beginCheckout() {
+		return checkout.begin(checkoutContent());
+	}
+
+	/** Is the cart still what was sent under `offlineId`? */
+	function isCheckoutOnScreen(offlineId) {
+		return checkout.id === offlineId && checkout.matches(checkoutContent());
+	}
+
 	async function submitInvoice(
 		targetDoctype = "Sales Invoice",
 		deliveryDate = null,
@@ -1243,6 +1283,8 @@ export function useInvoice() {
 			}
 
 			isSubmitting.value = true;
+			const tryId = targetDoctype === "Sales Invoice" ? beginCheckout() : null;
+			const triedTotal = grandTotal.value;
 
 			try {
 				// Step 1: Create invoice draft
@@ -1284,23 +1326,32 @@ export function useInvoice() {
 					}));
 				}
 
-				const draftInvoice = await updateInvoiceResource.submit({
-					data: invoiceData,
-				});
+				// An earlier try may have been saved: no new draft, the server looks the id up first
+				let invoiceDoc = invoiceData;
+				if (!tryId?.retry) {
+					const draftInvoice = await withTimeout(
+						updateInvoiceResource.submit({ data: invoiceData }),
+						ANSWER_TIMEOUT_MS
+					);
 
-				let invoiceDoc = draftInvoice;
-				if (draftInvoice && typeof draftInvoice === "object" && "data" in draftInvoice) {
-					invoiceDoc = draftInvoice.data;
-				}
+					invoiceDoc = draftInvoice;
+					if (draftInvoice && typeof draftInvoice === "object" && "data" in draftInvoice) {
+						invoiceDoc = draftInvoice.data;
+					}
 
-				if (!invoiceDoc || !invoiceDoc.name) {
-					throw new Error("Failed to create draft invoice - no invoice name returned");
+					if (!invoiceDoc || !invoiceDoc.name) {
+						throw new Error("Failed to create draft invoice - no invoice name returned");
+					}
 				}
 
 				const submitData = {
 					change_amount: remainingAmount.value < 0 ? Math.abs(remainingAmount.value) : 0,
 					write_off_amount: writeOffAmount || 0,
 				};
+				if (tryId) {
+					submitData.offline_id = tryId.offline_id;
+					submitData.cart_changed = tryId.cart_changed;
+				}
 
 				if (redeemedCustomerCredit > 0 && customerCreditDict.length > 0) {
 					submitData.redeemed_customer_credit = redeemedCustomerCredit;
@@ -1320,10 +1371,10 @@ export function useInvoice() {
 				}
 
 				try {
-					const result = await submitInvoiceResource.submit({
-						invoice: invoiceDoc,
-						data: submitData,
-					});
+					const result = await withTimeout(
+						submitInvoiceResource.submit({ invoice: invoiceDoc, data: submitData }),
+						ANSWER_TIMEOUT_MS
+					);
 
 					// Check if resource has error (frappe-ui pattern)
 					if (submitInvoiceResource.error) {
@@ -1342,6 +1393,7 @@ export function useInvoice() {
 						throw detailedError;
 					}
 
+					if (tryId) removeUnconfirmed(tryId.offline_id);
 					resetInvoice();
 					return result;
 				} catch (error) {
@@ -1384,6 +1436,7 @@ export function useInvoice() {
 			} catch (error) {
 				// Outer catch to ensure error propagates
 				console.error("Submit invoice outer error:", error);
+				if (tryId && isConnectionError(error)) addUnconfirmed(tryId.offline_id, triedTotal);
 				throw error;
 			} finally {
 				isSubmitting.value = false;
@@ -1405,6 +1458,8 @@ export function useInvoice() {
 			return;
 		}
 
+		// Remembered per profile, so a bill started with no connection still gets the default customer
+		const cacheKey = `pos_next_default_customer_${posProfile.value}`;
 		try {
 			const result = await getDefaultCustomerResource.submit({
 				pos_profile: posProfile.value,
@@ -1419,7 +1474,22 @@ export function useInvoice() {
 					customer_group: result.customer_group,
 				};
 			}
+			try {
+				localStorage.setItem(cacheKey, JSON.stringify(customer.value));
+			} catch {
+				// storage blocked: the next offline bill just starts without a customer
+			}
 		} catch (error) {
+			let saved = null;
+			try {
+				saved = JSON.parse(localStorage.getItem(cacheKey) || "null");
+			} catch {
+				saved = null;
+			}
+			if (saved?.name) {
+				customer.value = saved;
+				return;
+			}
 			// Silently fail - default customer is optional
 			console.log("No default customer set in POS Profile");
 		}
@@ -1430,6 +1500,7 @@ export function useInvoice() {
 	 * If a POS Profile is active and has a default customer, it will be pre-selected.
 	 */
 	function resetInvoice() {
+		checkout.reset();
 		invoiceItems.value = [];
 		payments.value = [];
 		exchange.value = null;
@@ -1452,6 +1523,7 @@ export function useInvoice() {
 	 * If a POS Profile is active and has a default customer, it will be pre-selected.
 	 */
 	async function clearCart() {
+		checkout.reset();
 		exchange.value = null;
 		// Return all serial numbers back to cache before clearing
 		for (const item of invoiceItems.value) {
@@ -1598,6 +1670,9 @@ export function useInvoice() {
 		submitInvoice,
 		resetInvoice,
 		clearCart,
+		checkout,
+		beginCheckout,
+		isCheckoutOnScreen,
 		setDefaultCustomer,
 		loadTaxRules,
 		setTaxInclusive,
@@ -1607,6 +1682,7 @@ export function useInvoice() {
 		computeLineTax,
 		rebuildIncrementalCache,
 		formatItemsForSubmission,
+		buildCustomerCreditPayload,
 		resolveUomPricing,
 
 		// Resources

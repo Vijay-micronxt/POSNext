@@ -222,8 +222,8 @@
 					<Button
 						variant="solid"
 						theme="red"
-						:disabled="!canSubmit || submitResource.loading"
-						:loading="submitResource.loading"
+						:disabled="!canSubmit || submitResource.loading || savingOffline"
+						:loading="submitResource.loading || savingOffline"
 						@click="handleSubmit"
 					>
 						{{ isEdit ? __("Update Exchange") : settle === "exchange" ? __("Add New Clothes") : __("Create Return") }}
@@ -250,6 +250,15 @@ import { usePOSShiftStore } from "@/stores/posShift";
 import { DEFAULT_CURRENCY, formatCurrency as formatCurrencyUtil, roundCurrency } from "@/utils/currency";
 import { Button, Dialog, FeatherIcon, call, createResource } from "frappe-ui";
 import { computed, nextTick, ref, watch } from "vue";
+import { usePOSSyncStore } from "@/stores/posSync";
+import { isOffline } from "@/utils/offline";
+import {
+	isOfflineCustomer,
+	offlineCustomerDetails,
+	resolveOfflineCustomer,
+} from "@/utils/offline/counterData";
+import { addUnconfirmed, createCheckoutId, isConnectionError, removeUnconfirmed } from "@/utils/checkoutId";
+import { offlineWorker } from "@/utils/offline/workerClient";
 import CreateCustomerDialog from "./CreateCustomerDialog.vue";
 
 const props = defineProps({
@@ -272,6 +281,7 @@ const settingsStore = usePOSSettingsStore();
 const shiftStore = usePOSShiftStore();
 const cartStore = usePOSCartStore();
 const customerSearchStore = useCustomerSearchStore();
+const syncStore = usePOSSyncStore();
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -403,8 +413,12 @@ function loadExchange(ex) {
 async function loadPaymentMethods() {
 	if (!props.posProfile) return;
 	try {
-		const doc = await call("frappe.client.get", { doctype: "POS Profile", name: props.posProfile });
-		paymentMethods.value = doc?.payments || [];
+		if (isOffline()) {
+			paymentMethods.value = (await offlineWorker.getCachedPaymentMethods(props.posProfile)) || [];
+		} else {
+			const doc = await call("frappe.client.get", { doctype: "POS Profile", name: props.posProfile });
+			paymentMethods.value = doc?.payments || [];
+		}
 		if (!refundMode.value) {
 			refundMode.value = paymentMethods.value.find((m) => m.default)?.mode_of_payment
 				|| paymentMethods.value[0]?.mode_of_payment
@@ -437,11 +451,13 @@ function onCustomerInput() {
 	}
 	customerTimer = setTimeout(async () => {
 		try {
-			const list = await call("pos_next.api.customers.get_customers", {
-				search_term: term,
-				pos_profile: props.posProfile,
-				limit: 8,
-			});
+			const list = isOffline()
+				? await offlineWorker.searchCachedCustomers(term, 8)
+				: await call("pos_next.api.customers.get_customers", {
+						search_term: term,
+						pos_profile: props.posProfile,
+						limit: 8,
+				  });
 			if (customerSearch.value.trim() === term) customerResults.value = list || [];
 		} catch (error) {
 			console.error("Customer search failed:", error);
@@ -482,13 +498,15 @@ async function searchItems(term) {
 	const request = ++itemRequest;
 	itemLoading.value = true;
 	try {
-		const list = await call("pos_next.api.items.get_items", {
-			pos_profile: props.posProfile,
-			search_term: term,
-			start: 0,
-			limit: 10,
-			show_variants_as_items: 1,
-		});
+		const list = isOffline()
+			? await offlineWorker.searchCachedItems(term, 10)
+			: await call("pos_next.api.items.get_items", {
+					pos_profile: props.posProfile,
+					search_term: term,
+					start: 0,
+					limit: 10,
+					show_variants_as_items: 1,
+			  });
 		if (request !== itemRequest) return null;
 		// Templates are never sold, only their variants
 		itemResults.value = (list || []).filter((it) => !it.has_variants);
@@ -561,9 +579,19 @@ function normalizeRate(row) {
 	row.rate = rate;
 }
 
-function handleSubmit() {
+async function handleSubmit() {
+	// A customer added offline: online, the return needs the real customer
+	if (!isOffline() && isOfflineCustomer(customer.value?.name)) {
+		const real = await resolveOfflineCustomer(customer.value.name);
+		if (!real) {
+			showError(__("The customer added offline could not be saved yet. Try again in a moment."));
+			return;
+		}
+		customer.value = { ...customer.value, ...real };
+	}
 	if (settle.value !== "exchange") {
-		submitResource.submit();
+		if (isOffline()) await saveOffline();
+		else submitResource.submit();
 		return;
 	}
 	// Nothing is saved yet: the clothes ride with the cart and are returned with the sale
@@ -587,10 +615,44 @@ function handleSubmit() {
 	showDialog.value = false;
 }
 
-const submitResource = createResource({
-	url: "pos_next.api.invoices.submit_invoice",
-	makeParams() {
-		const invoiceData = {
+/** No connection: the return waits in the offline queue and is made when the counter syncs. */
+const savingOffline = ref(false);
+async function saveOffline() {
+	if (savingOffline.value) return;
+	savingOffline.value = true;
+	try {
+		const invoiceData = withReturnId(returnData());
+		const offlineCustomer = await offlineCustomerDetails(invoiceData.customer);
+		if (offlineCustomer) invoiceData.offline_customer = offlineCustomer;
+		const saved = await offlineWorker.saveOfflineInvoice(invoiceData);
+		removeUnconfirmed(invoiceData.offline_id);
+		await syncStore.updatePendingCount();
+		emit("return-created", {
+			name: saved?.offline_id,
+			is_offline: true,
+			is_return: 1,
+			grand_total: -returnTotal.value,
+		});
+		showSuccess(__("Return saved on this counter. It is sent when the counter connects."));
+		showDialog.value = false;
+	} catch (error) {
+		showError(error?.message || __("Failed to create return invoice"));
+	} finally {
+		savingOffline.value = false;
+	}
+}
+
+// Same id on every try while the dialog is open, so a lost answer cannot refund twice
+const returnId = createCheckoutId();
+function withReturnId(data) {
+	const { offline_id, cart_changed } = returnId.begin(data);
+	return { ...data, offline_id, cart_changed };
+}
+
+/** The return as submit_invoice takes it. */
+function returnData() {
+	return JSON.parse(
+		JSON.stringify({
 			doctype: "Sales Invoice",
 			pos_profile: props.posProfile,
 			posa_pos_opening_shift: props.posOpeningShift,
@@ -616,19 +678,31 @@ const submitResource = createResource({
 			remarks: reason.value.trim()
 				? __("Return without invoice: {0}", [reason.value.trim()])
 				: __("Return without invoice"),
-		};
-		return { invoice: JSON.stringify(invoiceData), data: JSON.stringify({}) };
+		})
+	);
+}
+
+const submitResource = createResource({
+	url: "pos_next.api.invoices.submit_invoice",
+	makeParams() {
+		return { invoice: JSON.stringify(withReturnId(returnData())), data: JSON.stringify({}) };
 	},
 	transform(data) {
 		if (data?.exc) throw data;
 		return data;
 	},
 	onSuccess(data) {
+		removeUnconfirmed(returnId.id);
 		emit("return-created", data);
 		showSuccess(__("Return invoice {0} created successfully", [data.name]));
 		showDialog.value = false;
 	},
 	onError(error) {
+		if (isConnectionError(error)) {
+			addUnconfirmed(returnId.id, -returnTotal.value);
+			showError(__("The server did not answer. Press the button again: the return will not be made twice."));
+			return;
+		}
 		let message = error?.messages?.[0] || error?.message || __("Failed to create return invoice");
 		message = String(message).replace(/<[^>]*>/g, "");
 		showError(message);
@@ -640,6 +714,7 @@ watch(
 	(open) => {
 		if (!open) return;
 		resetForm();
+		returnId.reset();
 		if (isEdit.value) loadExchange(props.exchange);
 		if (!paymentMethods.value.length) loadPaymentMethods();
 		nextTick(() => itemInput.value?.focus());

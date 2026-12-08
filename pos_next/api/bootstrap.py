@@ -171,9 +171,13 @@ def _get_open_shift():
 				pos_profile_doc: Document
 			}
 	"""
+	from pos_next.api.offline_bills import shifts_waiting_for_bills
+
+	waiting = shifts_waiting_for_bills()
 	shift = frappe.db.get_value(
 		"POS Opening Shift",
 		{
+			**({"name": ["not in", waiting]} if waiting else {}),
 			"user": frappe.session.user,
 			"pos_closing_shift": ["is", "not set"],
 			"docstatus": 1,
