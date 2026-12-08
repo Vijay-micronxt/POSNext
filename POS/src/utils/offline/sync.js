@@ -1,6 +1,7 @@
 import { call } from "@/utils/apiWrapper";
 import { logger } from "@/utils/logger";
 import { CoalescingMutex } from "@/utils/mutex";
+import { billBeingEdited, isConnectionError, withTimeout } from "@/utils/checkoutId";
 import { db } from "./db";
 import { offlineState } from "./offlineState";
 import { removeOfflineReceiptPayload } from "./offlineReceiptCache";
@@ -14,7 +15,9 @@ export { generateOfflineId };
 const log = logger.create("Sync");
 
 // Mutex for sync operations
-const syncMutex = new CoalescingMutex({ timeout: 60000, name: "InvoiceSync" });
+// No timeout: a day's bills take many minutes, and letting go of the lock would start a second run
+// beside the first. A request that hangs is given up on its own (REQUEST_TIMEOUT_MS).
+const syncMutex = new CoalescingMutex({ timeout: 0, name: "InvoiceSync" });
 
 // ============================================================================
 // CONSTANTS
@@ -24,6 +27,13 @@ const SYNC_CONFIG = {
 	MAX_RETRY_COUNT: 3,
 	CLEANUP_AGE_DAYS: 7,
 	PING_TIMEOUT_MS: 3000,
+	REQUEST_TIMEOUT_MS: 120000,
+	// Breathing space between bills, so counters still billing are not held up
+	PAUSE_BETWEEN_BILLS_MS: 100,
+	// From this many bills on they go in packets, and the server saves them in the background
+	BULK_FROM: 20,
+	BULK_PACKET: 100,
+	STATUS_CHECK: 300,
 };
 
 // Duplicate error patterns to detect already-synced invoices
@@ -114,13 +124,16 @@ export const saveOfflineInvoice = async (invoiceData) => {
 	return { success: true, id, offline_id: offlineId };
 };
 
+/** Still the counter's to send: not saved, and not handed over to the server. */
+const isWaitingHere = (inv) => !inv.synced && !inv.superseded && inv.on_server !== "queued";
+
 /**
  * Get all pending (unsynced) offline invoices
  * @returns {Promise<Array>}
  */
 export const getOfflineInvoices = async () => {
 	try {
-		return await db.invoice_queue.filter((inv) => !inv.synced && !inv.superseded).toArray();
+		return await db.invoice_queue.filter(isWaitingHere).toArray();
 	} catch (error) {
 		log.error("Failed to get offline invoices", error);
 		return [];
@@ -151,7 +164,7 @@ export const getOfflineInvoiceByOfflineId = async (offlineId) => {
  */
 export const getOfflineInvoiceCount = async () => {
 	try {
-		return await db.invoice_queue.filter((inv) => !inv.synced && !inv.superseded).count();
+		return await db.invoice_queue.filter(isWaitingHere).count();
 	} catch (error) {
 		log.error("Failed to get offline invoice count", error);
 		return 0;
@@ -197,13 +210,19 @@ export const checkOfflineIdSynced = async (offlineId) => {
 	}
 };
 
+/** `message` of a failed call only names the method: the reason is in `messages`. */
+const allErrorText = (error) =>
+	[error?.exc_type, error?.message, error?.exc, error?.title, ...(error?.messages || [])]
+		.filter(Boolean)
+		.join(" ") || String(error);
+
 /**
  * Check if an error message indicates a duplicate invoice
  * @param {Error|string} error - Error to check
  * @returns {{isDuplicate: boolean, invoiceName: string|null}}
  */
 const checkDuplicateError = (error) => {
-	const errorMessage = error?.message || error?.exc || error?.title || String(error);
+	const errorMessage = allErrorText(error);
 	const isDuplicate = DUPLICATE_ERROR_PATTERNS.some((pattern) => errorMessage.includes(pattern));
 
 	if (!isDuplicate) return { isDuplicate: false, invoiceName: null };
@@ -218,7 +237,7 @@ const checkDuplicateError = (error) => {
  * @returns {boolean}
  */
 const isSyncInProgressError = (error) => {
-	const errorMessage = error?.message || error?.exc || error?.title || String(error);
+	const errorMessage = allErrorText(error);
 	return SYNC_IN_PROGRESS_PATTERNS.some((pattern) => errorMessage.includes(pattern));
 };
 
@@ -228,9 +247,7 @@ const isSyncInProgressError = (error) => {
  * @returns {boolean}
  */
 const isTransientDbError = (error) => {
-	const text = [error?.exc_type, error?.message, error?.exc, ...(error?.messages || [])]
-		.filter(Boolean)
-		.join(" ");
+	const text = allErrorText(error);
 	return TRANSIENT_DB_PATTERNS.some((pattern) => text.includes(pattern));
 };
 
@@ -320,8 +337,10 @@ const stringifyPricingRules = (value) => {
  * Items should already be formatted by formatItemsForSubmission() when saved.
  * This provides a safety net for legacy data.
  */
-const normalizeInvoiceForSync = (invoiceData, offlineId) => ({
+const normalizeInvoiceForSync = (invoiceData, offlineId, savedAt) => ({
 	...invoiceData,
+	// How long ago the bill was made: the server dates a bill of an earlier day by it
+	offline_age_ms: savedAt ? Math.max(0, Date.now() - savedAt) : 0,
 	offline_id: offlineId || invoiceData.offline_id,
 	items: invoiceData.items?.map((item) => ({
 		...item,
@@ -338,33 +357,23 @@ const normalizeInvoiceForSync = (invoiceData, offlineId) => ({
  */
 const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 	const MAX_IN_PROGRESS_RETRIES = 3;
+	const MAX_DB_BUSY_RETRIES = 8;
 	const IN_PROGRESS_WAIT_MS = 2000; // Wait 2 seconds between retries
 
 	const offlineId = invoice.offline_id || invoice.data?.offline_id;
 
-	// Pre-sync deduplication check
-	if (offlineId) {
-		const syncStatus = await checkOfflineIdSynced(offlineId);
-		if (syncStatus.synced) {
-			await markInvoiceSynced(invoice.id, syncStatus.sales_invoice, offlineId);
-			log.debug("Invoice already synced, skipping", {
-				id: invoice.id,
-				offline_id: offlineId,
-				sales_invoice: syncStatus.sales_invoice,
-			});
-			return { status: "skipped" };
-		}
-	}
-
-	// Prepare and submit
-	const invoiceData = normalizeInvoiceForSync(invoice.data, offlineId);
+	// The server checks offline_id first and gives back the bill it already has
+	const invoiceData = normalizeInvoiceForSync(invoice.data, offlineId, invoice.timestamp);
 
 	try {
-		const response = await call("pos_next.api.invoices.submit_invoice", {
-			data: JSON.stringify({ invoice: invoiceData, data: {} }),
-		});
+		const response = await withTimeout(
+			call("pos_next.api.invoices.submit_invoice", {
+				data: JSON.stringify({ invoice: invoiceData, data: {} }),
+			}),
+			SYNC_CONFIG.REQUEST_TIMEOUT_MS
+		);
 
-		if (response.message || response.name) {
+		if (response?.message || response?.name) {
 			const serverName = response.name || response.message;
 			await markInvoiceSynced(invoice.id, serverName, offlineId);
 			log.success("Invoice synced", {
@@ -372,7 +381,7 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 				offline_id: offlineId,
 				sales_invoice: serverName,
 			});
-			return { status: "success" };
+			return { status: response.duplicate_prevented ? "skipped" : "success" };
 		}
 
 		throw new Error("Invalid server response");
@@ -388,9 +397,10 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 		}
 
 		// Lock clash with another request (e.g. the RFID tray opening its basket at reconnect)
-		if (isTransientDbError(error) && retryCount < MAX_IN_PROGRESS_RETRIES) {
+		// or with another counter sending its own bills. Random wait, so two counters fall out of step.
+		if (isTransientDbError(error) && retryCount < MAX_DB_BUSY_RETRIES) {
 			log.debug("Database busy, retrying invoice sync", { id: invoice.id, retry: retryCount + 1 });
-			await sleep(IN_PROGRESS_WAIT_MS * (retryCount + 1));
+			await sleep(500 + Math.random() * 1500 * (retryCount + 1));
 			return syncInvoiceToServer(invoice, retryCount + 1);
 		}
 
@@ -400,32 +410,185 @@ const syncInvoiceToServer = async (invoice, retryCount = 0) => {
 };
 
 /**
- * Sync all pending offline invoices to server.
+ * Errors that are not about the bill: no answer, server down or restarting, cashier logged out.
+ * Every other bill would fail the same way, so the run stops and no bill is marked as failed.
+ */
+const stopsSync = (error) =>
+	isConnectionError(error) ||
+	!error?.status ||
+	[401, 429, 502, 503, 504].includes(error.status) ||
+	["SessionExpired", "AuthenticationError", "CSRFTokenError", "SessionStopped"].includes(error.exc_type);
+
+const emptyResult = () => ({
+	success: 0,
+	failed: 0,
+	skipped: 0,
+	uploaded: 0,
+	errors: [],
+	stopped: false,
+});
+
+/** What the server says about a bill handed over to it, put on its queue row. */
+const applyServerState = async (row, state) => {
+	if (state.status === "Done") {
+		await markInvoiceSynced(row.id, state.sales_invoice, row.offline_id);
+	} else if (state.status === "Queued") {
+		await db.invoice_queue.update(row.id, {
+			on_server: "queued",
+			sync_failed: false,
+			retry_count: 0,
+			error: null,
+		});
+	} else if (state.status === "Discarded") {
+		await db.invoice_queue.update(row.id, {
+			superseded: true,
+			superseded_at: Date.now(),
+			on_server: "discarded",
+		});
+	} else {
+		// "Failed": the server keeps it too. "Refused": it did not take it.
+		await db.invoice_queue.update(row.id, {
+			on_server: state.status === "Failed" ? "failed" : null,
+			sync_failed: true,
+			retry_count: Math.max(row.retry_count || 0, 1),
+			error: state.error,
+		});
+	}
+};
+
+/**
+ * Hand bills over to the server in packets. A packet whose answer got lost is simply sent again.
+ * @param {Array} rows - queue rows
+ * @param {Object} result - sync result, added to
+ * @param {Function} [onProgress]
+ */
+const uploadBills = async (rows, result, onProgress) => {
+	for (let done = 0; done < rows.length; done += SYNC_CONFIG.BULK_PACKET) {
+		onProgress?.({ done, total: rows.length });
+		// Read again: one may have been edited or deleted since the run began
+		const packet = (
+			await db.invoice_queue.bulkGet(
+				rows.slice(done, done + SYNC_CONFIG.BULK_PACKET).map((row) => row.id)
+			)
+		).filter((row) => row && isWaitingHere(row) && row.offline_id !== billBeingEdited());
+		if (!packet.length) continue;
+		try {
+			const states = await withTimeout(
+				call("pos_next.api.offline_bills.upload", {
+					bills: JSON.stringify(
+						packet.map((row) => normalizeInvoiceForSync(row.data, row.offline_id, row.timestamp))
+					),
+				}),
+				SYNC_CONFIG.REQUEST_TIMEOUT_MS
+			);
+			for (const row of packet) {
+				const state = states?.[row.offline_id];
+				if (!state) continue;
+				await applyServerState(row, state);
+				if (state.status === "Refused") result.failed++;
+				else result.uploaded++;
+			}
+		} catch (error) {
+			log.warn(`Sending bills in bulk stopped at ${done} of ${rows.length}`, error);
+			result.stopped = true;
+			return;
+		}
+	}
+};
+
+/** Bills the server holds: how far is it? Returns how many it is still to save. */
+export const checkBillsOnServer = async () => {
+	const held = await db.invoice_queue
+		.filter((inv) => !inv.synced && !inv.superseded && Boolean(inv.on_server))
+		.toArray();
+	if (held.length && !isOffline()) {
+		// The server takes the oldest first
+		held.sort((a, b) => a.timestamp - b.timestamp);
+		const rows = held.slice(0, SYNC_CONFIG.STATUS_CHECK);
+		const states = await call("pos_next.api.offline_bills.status", {
+			offline_ids: JSON.stringify(rows.map((row) => row.offline_id)),
+		});
+		for (const row of rows) {
+			const state = states?.[row.offline_id];
+			const known = row.on_server === "failed" ? "Failed" : "Queued";
+			// Not changed here while the answer was on its way
+			const now = await db.invoice_queue.get(row.id);
+			if (!state || state.status === known || now?.on_server !== row.on_server) continue;
+			await applyServerState(row, state);
+		}
+	}
+	return db.invoice_queue
+		.filter((inv) => !inv.synced && !inv.superseded && inv.on_server === "queued")
+		.count();
+};
+
+/** Bills that only this counter has: the shift cannot be closed without them. */
+export const countBillsOnlyHere = () =>
+	db.invoice_queue.filter((inv) => !inv.synced && !inv.superseded && !inv.on_server).count();
+
+/** One tab of this browser at a time (they share the queue). Browsers without locks: the server de-duplicates. */
+const onlyThisTab = async (fn) => {
+	if (!globalThis.navigator?.locks) return fn();
+	return navigator.locks.request("pos_next_invoice_sync", { ifAvailable: true }, (lock) =>
+		lock ? fn() : emptyResult()
+	);
+};
+
+/**
+ * Sync all pending offline invoices to server, one after the other in the order they were made.
  * Uses a mutex to ensure only one sync operation runs at a time.
  * Concurrent callers will wait for the ongoing sync and receive its result.
  *
- * @returns {Promise<{success: number, failed: number, skipped: number, errors: Array}>}
+ * @param {Object} [options]
+ * @param {boolean} [options.skipFailed] - leave out bills the server refused MAX_RETRY_COUNT times
+ * @param {boolean} [options.bulk] - many bills may go in packets (POS Settings)
+ * @param {boolean} [options.handOver] - send them all in packets, however few and even if refused before
+ * @param {Function} [options.onProgress] - called with { done, total }
+ * @returns {Promise<{success: number, failed: number, skipped: number, errors: Array, stopped: boolean}>}
  */
-export const syncOfflineInvoices = async () => {
+export const syncOfflineInvoices = async ({
+	skipFailed = false,
+	bulk = false,
+	handOver = false,
+	onProgress = null,
+} = {}) => {
 	if (isOffline()) {
 		log.debug("Cannot sync while offline");
-		return { success: 0, failed: 0, skipped: 0, errors: [] };
+		return emptyResult();
 	}
 
-	return await syncMutex.withLock(async () => {
+	const run = async () => {
 		// Customers added offline first: their bills need the real customer
 		await syncOfflineCustomers();
-		const pendingInvoices = await getOfflineInvoices();
+		let pendingInvoices = (await getOfflineInvoices()).filter(
+			(inv) => !(skipFailed && inv.sync_failed)
+		);
+		const result = emptyResult();
+		if (!pendingInvoices.length) return result;
 
-		if (!pendingInvoices.length) {
-			return { success: 0, failed: 0, skipped: 0, errors: [] };
+		if (bulk) {
+			const rows = pendingInvoices.filter((inv) => inv.offline_id && (handOver || !inv.sync_failed));
+			if (handOver || rows.length >= SYNC_CONFIG.BULK_FROM) {
+				await uploadBills(rows, result, onProgress);
+				if (result.stopped || handOver) return result;
+				pendingInvoices = pendingInvoices.filter((inv) => !rows.includes(inv));
+			}
 		}
 
-		log.info(`Starting sync of ${pendingInvoices.length} invoice(s)`);
+		const total = pendingInvoices.length;
+		log.info(`Starting sync of ${total} invoice(s)`);
 
-		const result = { success: 0, failed: 0, skipped: 0, errors: [] };
+		for (let done = 0; done < total; done++) {
+			onProgress?.({ done, total });
+			if (isOffline()) {
+				result.stopped = true;
+				break;
+			}
+			// Read again: it may have been edited or deleted since the run began
+			const invoice = await db.invoice_queue.get(pendingInvoices[done].id);
+			if (!invoice || invoice.synced || invoice.superseded) continue;
+			if (billBeingEdited() && invoice.offline_id === billBeingEdited()) continue;
 
-		for (const invoice of pendingInvoices) {
 			try {
 				const syncResult = await syncInvoiceToServer(invoice);
 
@@ -450,6 +613,18 @@ export const syncOfflineInvoices = async () => {
 					continue;
 				}
 
+				if (stopsSync(error)) {
+					log.warn(`Sync stopped at ${done} of ${total}: no usable answer from the server`);
+					result.stopped = true;
+					break;
+				}
+
+				// Nothing wrong with the bill, the database was busy: it stays in the queue for the next run
+				if (isTransientDbError(error) || isSyncInProgressError(error)) {
+					result.stopped = true;
+					continue;
+				}
+
 				// Handle genuine failure
 				result.errors.push({
 					invoiceId: invoice.id,
@@ -461,6 +636,7 @@ export const syncOfflineInvoices = async () => {
 				await handleSyncFailure(invoice, syncErrorText(error));
 				result.failed++;
 			}
+			await sleep(SYNC_CONFIG.PAUSE_BETWEEN_BILLS_MS);
 		}
 
 		// Cleanup old synced invoices
@@ -470,10 +646,13 @@ export const syncOfflineInvoices = async () => {
 			success: result.success,
 			skipped: result.skipped,
 			failed: result.failed,
+			stopped: result.stopped,
 		});
 
 		return result;
-	}, log.debug.bind(log));
+	};
+
+	return await syncMutex.withLock(() => onlyThisTab(run), log.debug.bind(log));
 };
 
 /**

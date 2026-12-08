@@ -4,6 +4,8 @@
 from __future__ import unicode_literals
 
 import json
+import re
+from datetime import timedelta
 from functools import lru_cache
 
 import frappe
@@ -706,9 +708,33 @@ def validate_return_items(original_invoice_name, return_items, doctype="Sales In
 # ==========================================
 
 
+BILL_TURN_WAIT_SECONDS = 30
+
+
+def bill_lock_name():
+	return f"pos_next_bill:{frappe.conf.db_name}"[:64]
+
+
+def _wait_for_turn(method):
+	"""Save POS bills of a site one after the other.
+
+	They queue for the next bill number anyway. But a request that was already reading when another
+	one took a number is refused by MariaDB 11.6+ ("Record has changed since last read in table
+	'tabSeries'"), so a counter sending its offline bills made every other counter's bills fail.
+	The lock belongs to the database connection: it goes when the request ends, after its commit."""
+	request = getattr(frappe.local, "request", None)
+	if not request or not request.path.endswith(f"pos_next.api.invoices.{method}"):
+		return  # called from other code: its transaction is not ours to restart
+	if frappe.db.db_type != "mariadb":
+		return
+	frappe.db.sql("select get_lock(%s, %s)", (bill_lock_name(), BILL_TURN_WAIT_SECONDS))
+	frappe.db.rollback()  # nothing is written yet: read what the one before saved
+
+
 @frappe.whitelist()
 def update_invoice(data):
 	"""Create or update invoice draft (Step 1)."""
+	_wait_for_turn("update_invoice")
 	try:
 		data = json.loads(data) if isinstance(data, str) else data
 		data = _strip_server_managed_fields(data)
@@ -1123,14 +1149,16 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 	    - invoice_data (dict): Existing invoice data if already_synced
 	    - sync_record_name (str): Name of the sync record for this attempt
 	"""
-	# Acquire row-level lock to prevent race conditions
+	# Plain read first: locking a row that is not there locks the gap around it, and two counters
+	# inserting their own ids into the same gap deadlock. The unique index settles a real race below.
+	fields = ["name", "sales_invoice", "status", "modified"]
 	existing_sync = frappe.db.get_value(
-		"Offline Invoice Sync",
-		{"offline_id": offline_id},
-		["name", "sales_invoice", "status", "modified"],
-		as_dict=True,
-		for_update=True,
+		"Offline Invoice Sync", {"offline_id": offline_id}, fields, as_dict=True
 	)
+	if existing_sync:
+		existing_sync = frappe.db.get_value(
+			"Offline Invoice Sync", existing_sync.name, fields, as_dict=True, for_update=True
+		)
 
 	if existing_sync:
 		sync_status = existing_sync.get("status")
@@ -1173,6 +1201,11 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 							"offline_id": offline_id,
 						},
 					}
+				if existing_invoice.docstatus == 2:
+					# Sent again after someone cancelled it: a manager decides, it is not made anew
+					frappe.throw(
+						_("This bill was saved as {0} and then cancelled.").format(existing_invoice.name)
+					)
 
 			# Synced record points to deleted/invalid invoice - allow retry
 			return _reuse_sync_record(sync_record_name)
@@ -1193,13 +1226,50 @@ def _ensure_offline_uniqueness(offline_id, pos_profile=None, customer=None):
 			}
 		)
 		pending_sync.flags.ignore_permissions = True
+		# a customer added offline is made later in this request
+		pending_sync.flags.ignore_links = True
 		pending_sync.insert()
 
 		return {"already_synced": False, "sync_record_name": pending_sync.name}
-	except frappe.DuplicateEntryError:
-		# Race condition: another request just created the record
-		# Retry the check to get the new record
-		return _ensure_offline_uniqueness(offline_id, pos_profile, customer)
+	except (frappe.DuplicateEntryError, frappe.UniqueValidationError):
+		# The same bill came in twice at once and the other request saved it first (the insert waits
+		# for it). Nothing of this request is kept: start from fresh data and give that bill back.
+		frappe.db.rollback()
+		frappe.clear_messages()
+		if frappe.db.exists("Offline Invoice Sync", {"offline_id": offline_id, "status": "Synced"}):
+			return _ensure_offline_uniqueness(offline_id, pos_profile, customer)
+		frappe.throw(
+			_("This invoice is currently being processed. Please wait."),
+			exc=frappe.ValidationError,
+			title="SYNC_IN_PROGRESS",
+		)
+
+
+def _apply_offline_bill_date(invoice):
+	"""A bill made offline on an earlier day keeps that day, not the day the counter got its connection back.
+
+	`offline_age_ms` is how long ago the counter saved the bill, so a wrong clock on the counter does
+	not matter. A bill of today keeps the sync time: backdating by hours would only add stock reposts."""
+	age_ms = flt(invoice.pop("offline_age_ms", 0))
+	if age_ms <= 0:
+		return
+	now = frappe.utils.now_datetime()
+	made_at = now - timedelta(milliseconds=age_ms)
+	if made_at.date() >= now.date():
+		return
+	shift = invoice.get("posa_pos_opening_shift")
+	opened = frappe.db.get_value("POS Opening Shift", shift, "period_start_date") if shift else None
+	if not opened or made_at < opened:
+		return  # older than its own shift: the counter's clock jumped in between
+	if invoice.get("return_against"):
+		sold = frappe.db.get_value(
+			DOCTYPE_SALES_INVOICE, invoice["return_against"], ["posting_date", "posting_time"], as_dict=True
+		)
+		if sold and made_at < frappe.utils.get_datetime(f"{sold.posting_date} {sold.posting_time}"):
+			return
+	invoice["set_posting_time"] = 1
+	invoice["posting_date"] = str(made_at.date())
+	invoice["posting_time"] = made_at.strftime("%H:%M:%S")
 
 
 def _complete_offline_sync(sync_record_name, invoice_name):
@@ -1213,18 +1283,12 @@ def _complete_offline_sync(sync_record_name, invoice_name):
 	if not sync_record_name:
 		return
 
-	try:
-		sync_doc = frappe.get_doc("Offline Invoice Sync", sync_record_name)
-		sync_doc.sales_invoice = invoice_name
-		sync_doc.status = "Synced"
-		sync_doc.synced_at = frappe.utils.now_datetime()
-		sync_doc.flags.ignore_permissions = True
-		sync_doc.save()
-	except Exception as error:
-		frappe.log_error(
-			title="Offline Sync Completion Error",
-			message=f"Failed to complete sync record {sync_record_name} for invoice {invoice_name}: {error!s}",
-		)
+	# Not caught: a bill saved without its record could be made a second time
+	frappe.db.set_value(
+		"Offline Invoice Sync",
+		sync_record_name,
+		{"sales_invoice": invoice_name, "status": "Synced", "synced_at": frappe.utils.now_datetime()},
+	)
 
 
 def _cleanup_failed_sync(sync_record_name):
@@ -1295,6 +1359,7 @@ def check_offline_invoice_synced(offline_id):
 @frappe.whitelist()
 def submit_invoice(invoice=None, data=None):
 	"""Submit the invoice (Step 2)."""
+	_wait_for_turn("submit_invoice")
 	# Handle different calling conventions
 	if invoice is None:
 		if data:
@@ -1339,11 +1404,6 @@ def submit_invoice(invoice=None, data=None):
 	pos_profile = invoice.get("pos_profile")
 	doctype = invoice.get("doctype", "Sales Invoice")
 
-	# Customer added at the counter while it was offline: find or make the real one first
-	from pos_next.api.customers import attach_offline_customer
-
-	attach_offline_customer(invoice)
-
 	# Normalize pricing_rules before processing
 	standardize_pricing_rules(invoice.get("items"))
 
@@ -1356,6 +1416,8 @@ def submit_invoice(invoice=None, data=None):
 	# update to "synced" after successful submission.
 	# ========================================================================
 	offline_id = invoice.get("offline_id") or data.get("offline_id")
+	# The cart was changed after an earlier try to save it under the same id
+	cart_changed = cint(invoice.pop("cart_changed", 0) or data.get("cart_changed"))
 	sync_record_name = None
 
 	if offline_id:
@@ -1364,6 +1426,17 @@ def submit_invoice(invoice=None, data=None):
 		)
 
 		if dedup_result and dedup_result.get("already_synced"):
+			saved = dedup_result.get("invoice_data", {})
+			if cart_changed:
+				frappe.throw(
+					_(
+						"This bill was already saved as {0} ({1}) before it was changed. Clear it and bill only what is not on {0}."
+					).format(saved.get("name"), frappe.utils.fmt_money(saved.get("grand_total"))),
+					title=_("Bill already saved"),
+				)
+			from pos_next.api.offline_bills import mark_done
+
+			mark_done(offline_id, saved.get("name"))
 			# Invoice was already synced - return the existing invoice details
 			return dedup_result.get("invoice_data", {})
 
@@ -1374,6 +1447,12 @@ def submit_invoice(invoice=None, data=None):
 	invoice_submitted = False
 
 	try:
+		# Customer added at the counter while it was offline: find or make the real one first
+		from pos_next.api.customers import attach_offline_customer
+
+		attach_offline_customer(invoice)
+		_apply_offline_bill_date(invoice)
+
 		# Offline bill from an RFID counter: its tray reads become an RFID basket first
 		from pos_next.api.rfid import attach_offline_basket
 
@@ -1533,7 +1612,9 @@ def submit_invoice(invoice=None, data=None):
 		# Save before submit
 		invoice_doc.flags.ignore_permissions = True
 		frappe.flags.ignore_account_permission = True
-		invoice_doc.save()
+		# A whole day's bills in the background: submitting saves and checks it as well
+		if not frappe.flags.pos_next_offline_batch:
+			invoice_doc.save()
 
 		# Submit invoice
 		invoice_doc.submit()
@@ -1600,6 +1681,9 @@ def submit_invoice(invoice=None, data=None):
 		# Complete the offline sync record
 		if sync_record_name:
 			_complete_offline_sync(sync_record_name, invoice_doc.name)
+			from pos_next.api.offline_bills import mark_done
+
+			mark_done(offline_id, invoice_doc.name)
 
 		# Handle credit redemption after successful submission
 		if redeemed_customer_credit and customer_credit_dict:
@@ -1730,6 +1814,10 @@ def _return_delivered_stock(return_doc, delivered):
 				r.serial_and_batch_bundle = None
 		if ret.meta.has_field("custom_rfid_basket"):
 			ret.custom_rfid_basket = None
+		if cint(return_doc.get("set_posting_time")):
+			ret.set_posting_time = 1
+			ret.posting_date = return_doc.posting_date
+			ret.posting_time = return_doc.posting_time
 		ret.calculate_taxes_and_totals()
 		ret.flags.ignore_permissions = True
 		ret.insert()
@@ -1792,6 +1880,11 @@ def _make_exchange_return(sale_doc, exchange):
 		if reason
 		else _("Exchange on {0}").format(sale_doc.name),
 	}
+	if cint(sale_doc.get("set_posting_time")):
+		# sale made offline on an earlier day: the clothes came back that day too
+		return_data.update(
+			set_posting_time=1, posting_date=str(sale_doc.posting_date), posting_time=str(sale_doc.posting_time)
+		)
 	created = update_invoice(json.dumps(return_data))
 	return_doc = frappe.get_doc(DOCTYPE_SALES_INVOICE, created.get("name"))
 	return_doc.flags.ignore_permissions = True
@@ -1930,6 +2023,19 @@ def get_invoice(invoice_name):
 	return result
 
 
+def _bills_of_offline_receipt(term):
+	"""Invoices of a receipt printed offline: it shows OFF- and the start of the bill's offline id."""
+	code = cstr(term).strip().lower().removeprefix("pos_offline_").removeprefix("off-")
+	if not re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]*", code):
+		return []
+	return frappe.get_all(
+		"Offline Invoice Sync",
+		filters={"offline_id": ["like", f"pos_offline_{code}%"], "status": "Synced"},
+		pluck="sales_invoice",
+		limit=10,
+	)
+
+
 def _apply_invoice_search(query, si, search=None):
 	"""Narrow a Sales Invoice query by a free-text search.
 
@@ -1952,6 +2058,9 @@ def _apply_invoice_search(query, si, search=None):
 		).run(pluck=True)
 		if mobile_matches:
 			condition = condition | si.customer.isin(mobile_matches)
+		receipt_matches = _bills_of_offline_receipt(search)
+		if receipt_matches:
+			condition = condition | si.name.isin(receipt_matches)
 		query = query.where(condition)
 
 	return query
@@ -2903,6 +3012,10 @@ def get_offline_return_pack(pos_profile, pos_opening_shift=None, days=None):
 	if not headers:
 		return out
 	names = [h.name for h in headers]
+	offline_ids = dict(
+		frappe.get_all("Offline Invoice Sync", {"sales_invoice": ["in", names], "status": "Synced"},
+			["sales_invoice", "offline_id"], as_list=True)
+	)
 
 	def by_parent(rows):
 		grouped = {}
@@ -2974,6 +3087,7 @@ def get_offline_return_pack(pos_profile, pos_opening_shift=None, days=None):
 		bill_payments = _remap_foreign_payment_modes(bill_payments, current_profile, h.pos_profile)
 		out["invoices"][h.name] = {
 			"name": h.name,
+			"offline_id": offline_ids.get(h.name),
 			"customer": h.customer,
 			"customer_name": h.customer_name,
 			"contact_mobile": h.contact_mobile,

@@ -8,6 +8,7 @@ import frappe
 from frappe import _
 from frappe.utils import get_datetime, nowdate, nowtime
 
+from pos_next.api.offline_bills import close_after_bills, has_open_bills, shifts_waiting_for_bills
 from pos_next.api.utilities import get_wallet_payment_modes
 
 
@@ -84,6 +85,10 @@ def check_opening_shift(user=None):
 		fields=["name", "pos_profile", "period_start_date"],
 		order_by="period_start_date desc",
 	)
+
+	# Closed by the cashier, waiting for its offline bills: not a shift to bill on any more
+	waiting = shifts_waiting_for_bills()
+	open_shifts = [s for s in open_shifts if s["name"] not in waiting]
 
 	if not open_shifts:
 		return None
@@ -180,6 +185,11 @@ def submit_closing_shift(closing_shift):
 		# If it's a dict, convert to JSON string
 		if isinstance(closing_shift, dict):
 			closing_shift = json.dumps(closing_shift)
+
+		closing = json.loads(closing_shift)
+		pending_shown = (closing.pop("offline_pending", None) or {}).get("count")
+		if pending_shown or has_open_bills(closing.get("pos_opening_shift")):
+			return close_after_bills(closing)
 
 		result = submit_shift(closing_shift)
 		return {"name": result, "status": "success"}

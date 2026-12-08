@@ -257,6 +257,7 @@ import {
 	offlineCustomerDetails,
 	resolveOfflineCustomer,
 } from "@/utils/offline/counterData";
+import { addUnconfirmed, createCheckoutId, isConnectionError, removeUnconfirmed } from "@/utils/checkoutId";
 import { offlineWorker } from "@/utils/offline/workerClient";
 import CreateCustomerDialog from "./CreateCustomerDialog.vue";
 
@@ -620,10 +621,11 @@ async function saveOffline() {
 	if (savingOffline.value) return;
 	savingOffline.value = true;
 	try {
-		const invoiceData = returnData();
+		const invoiceData = withReturnId(returnData());
 		const offlineCustomer = await offlineCustomerDetails(invoiceData.customer);
 		if (offlineCustomer) invoiceData.offline_customer = offlineCustomer;
 		const saved = await offlineWorker.saveOfflineInvoice(invoiceData);
+		removeUnconfirmed(invoiceData.offline_id);
 		await syncStore.updatePendingCount();
 		emit("return-created", {
 			name: saved?.offline_id,
@@ -638,6 +640,13 @@ async function saveOffline() {
 	} finally {
 		savingOffline.value = false;
 	}
+}
+
+// Same id on every try while the dialog is open, so a lost answer cannot refund twice
+const returnId = createCheckoutId();
+function withReturnId(data) {
+	const { offline_id, cart_changed } = returnId.begin(data);
+	return { ...data, offline_id, cart_changed };
 }
 
 /** The return as submit_invoice takes it. */
@@ -676,18 +685,24 @@ function returnData() {
 const submitResource = createResource({
 	url: "pos_next.api.invoices.submit_invoice",
 	makeParams() {
-		return { invoice: JSON.stringify(returnData()), data: JSON.stringify({}) };
+		return { invoice: JSON.stringify(withReturnId(returnData())), data: JSON.stringify({}) };
 	},
 	transform(data) {
 		if (data?.exc) throw data;
 		return data;
 	},
 	onSuccess(data) {
+		removeUnconfirmed(returnId.id);
 		emit("return-created", data);
 		showSuccess(__("Return invoice {0} created successfully", [data.name]));
 		showDialog.value = false;
 	},
 	onError(error) {
+		if (isConnectionError(error)) {
+			addUnconfirmed(returnId.id, -returnTotal.value);
+			showError(__("The server did not answer. Press the button again: the return will not be made twice."));
+			return;
+		}
 		let message = error?.messages?.[0] || error?.message || __("Failed to create return invoice");
 		message = String(message).replace(/<[^>]*>/g, "");
 		showError(message);
@@ -699,6 +714,7 @@ watch(
 	(open) => {
 		if (!open) return;
 		resetForm();
+		returnId.reset();
 		if (isEdit.value) loadExchange(props.exchange);
 		if (!paymentMethods.value.length) loadPaymentMethods();
 		nextTick(() => itemInput.value?.focus());

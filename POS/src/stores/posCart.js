@@ -125,6 +125,9 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		setManualBillDiscount,
 		displayLineAmount,
 		billDiscountFields,
+		checkout,
+		beginCheckout,
+		isCheckoutOnScreen,
 	} = useInvoice();
 
 	const offersStore = usePOSOffersStore();
@@ -2008,6 +2011,12 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		buildOfferEvaluationPayload,
 		formatItemsForSubmission,
 		buildCustomerCreditPayload,
+		beginCheckout,
+		isCheckoutOnScreen,
+		checkoutId: () => checkout.id,
+		checkoutState: () => checkout.state(),
+		restoreCheckout: (state) => checkout.restore(state),
+		adoptCheckout: (offlineId) => checkout.adopt(offlineId),
 
 		// Offers removed by the cashier on this bill
 		declinedOffers,

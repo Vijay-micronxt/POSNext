@@ -17,7 +17,7 @@ import { call } from "@/utils/apiWrapper";
 import { logger } from "@/utils/logger";
 import { db, getSetting, setSetting } from "./db";
 import { offlineState } from "./offlineState";
-import { generateUUID } from "./uuid";
+import { generateUUID, offlineReceiptNo } from "./uuid";
 
 const log = logger.create("CounterData");
 
@@ -96,6 +96,7 @@ export async function offlineReturnableBills(posProfile, term = "") {
 		if (
 			needle &&
 			!inv.name.toLowerCase().includes(needle) &&
+			!offlineReceiptNo(inv.offline_id).toLowerCase().includes(needle) &&
 			!String(inv.customer_name || "").toLowerCase().includes(needle) &&
 			!String(inv.customer || "").toLowerCase().includes(needle) &&
 			!String(inv.contact_mobile || "").toLowerCase().includes(needle)
@@ -103,6 +104,7 @@ export async function offlineReturnableBills(posProfile, term = "") {
 			continue;
 		bills.push({
 			name: inv.name,
+			receipt_no: offlineReceiptNo(inv.offline_id),
 			customer: inv.customer,
 			customer_name: inv.customer_name,
 			contact_mobile: inv.contact_mobile,
@@ -138,7 +140,11 @@ export async function prepareOfflineReturn(posProfile, invoiceName) {
 	if (!inv && pack?.invoices && invoiceName) {
 		// Part of the number typed (e.g. "00080"): use it when exactly one bill matches
 		const term = String(invoiceName).trim().toLowerCase();
-		const hits = Object.keys(pack.invoices).filter((n) => n.toLowerCase().includes(term));
+		const hits = Object.keys(pack.invoices).filter(
+			(n) =>
+				n.toLowerCase().includes(term) ||
+				offlineReceiptNo(pack.invoices[n].offline_id).toLowerCase() === term
+		);
 		if (hits.length === 1) inv = pack.invoices[hits[0]];
 	}
 	if (!inv) {

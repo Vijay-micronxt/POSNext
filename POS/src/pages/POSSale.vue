@@ -690,6 +690,8 @@
 				:is-offline="offlineStore.isOffline"
 				:pending-invoices="offlineStore.pendingInvoicesList"
 				:is-syncing="offlineStore.isSyncing"
+				:progress="offlineStore.syncProgress"
+				:bills-on-server="offlineStore.billsOnServer"
 				:currency="shiftStore.profileCurrency"
 				@sync-all="handleSyncAll"
 				@delete-invoice="handleDeleteOfflineInvoice"
@@ -1258,6 +1260,7 @@ import { usePOSEvents } from "@/composables/usePOSEvents";
 import { useLocale } from "@/composables/useLocale";
 import { session } from "@/data/session";
 import { useUserData } from "@/data/user";
+import { isConnectionError, removeUnconfirmed, unconfirmedBills } from "@/utils/checkoutId";
 import { parseError } from "@/utils/errorHandler";
 import { cleanupUserSession } from "@/utils/sessionCleanup";
 import { offlineWorker } from "@/utils/offline/workerClient";
@@ -2081,9 +2084,13 @@ async function handleShiftOpened() {
 	showSuccess(__("You can now start making sales"));
 }
 
-async function handleShiftClosed() {
+async function handleShiftClosed({ waiting = false } = {}) {
 	uiStore.showCloseShiftDialog = false;
-	showSuccess(__("Shift closed successfully"));
+	showSuccess(
+		waiting
+			? __("Shift closed. The server makes the final closing entry once all offline bills are saved.")
+			: __("Shift closed successfully")
+	);
 
 	// Check if logout should happen after closing shift
 	if (logoutAfterClose.value) {
@@ -2625,6 +2632,10 @@ async function handlePaymentCompleted(paymentData) {
 			cartStore.setWriteOffAmount(paymentData.write_off_amount);
 		}
 
+		// The queued bill being edited, unless the cart was emptied or replaced since
+		const editing =
+			editingOfflineContext?.originalOfflineId === cartStore.checkoutId() ? editingOfflineContext : null;
+
 		// Delete draft if it exists (since we're submitting/saving invoice)
 		const draftIdToDelete = cartStore.currentDraftId;
 
@@ -2670,7 +2681,10 @@ async function handlePaymentCompleted(paymentData) {
 			// are all correctly formatted for ERPNext
 			const preparedItems = cartStore.formatItemsForSubmission(cartStore.invoiceItems);
 
+			const tryId = cartStore.beginCheckout();
 			const invoiceData = {
+				offline_id: tryId.offline_id,
+				cart_changed: tryId.cart_changed,
 				pos_profile: cartStore.posProfile,
 				posa_pos_opening_shift: cartStore.posOpeningShift,
 				company: shiftStore.profileCompany,
@@ -2695,7 +2709,7 @@ async function handlePaymentCompleted(paymentData) {
 				change_amount: paymentData.change_amount || 0,
 				is_credit_sale: paymentData.is_credit_sale ? 1 : 0,
 				receivable_account: paymentData.receivable_account || null,
-				edited_from: editingOfflineContext?.originalOfflineId || null,
+				edited_from: editing?.originalOfflineId || null,
 				// RFID counter: the codes read, turned into a basket when the bill syncs
 				...rfidOffline,
 			};
@@ -2707,19 +2721,9 @@ async function handlePaymentCompleted(paymentData) {
 			const offlineReceiptName =
 				saveResult?.offline_id || invoiceData.offline_id || `pos_offline_${Date.now()}`;
 
-			// If this checkout was an edit of a previously-queued invoice, mark
-			// the original row as superseded (keeps audit trail, excludes from sync).
-			if (editingOfflineContext?.originalQueueId) {
-				try {
-					await offlineWorker.supersedeOfflineInvoice(
-						editingOfflineContext.originalQueueId,
-						offlineReceiptName
-					);
-				} catch (err) {
-					log.error("Failed to supersede original offline invoice:", err);
-				}
-				editingOfflineContext = null;
-			}
+			// From here the queue looks after it. An edited bill took the place of its own queue row.
+			removeUnconfirmed(tryId.offline_id);
+			editingOfflineContext = null;
 
 			const paidAmount = paymentData.paid_amount ?? cartStore.grandTotal ?? 0;
 			const grandTotal = cartStore.grandTotal || 0;
@@ -2810,11 +2814,11 @@ async function handlePaymentCompleted(paymentData) {
 				// offline invoice, mark the original row as superseded so the
 				// background sync doesn't push it as a duplicate. We pass the
 				// server invoice name as replaced_by for audit trail.
-				if (editingOfflineContext?.originalQueueId) {
+				if (editing) {
 					const serverName = result.name || result.message?.name || null;
 					try {
 						await offlineWorker.supersedeOfflineInvoice(
-							editingOfflineContext.originalQueueId,
+							editing.originalQueueId,
 							serverName
 						);
 					} catch (err) {
@@ -2888,11 +2892,16 @@ async function handlePaymentCompleted(paymentData) {
 		log.error("Error submitting invoice:", error);
 		uiStore.showPaymentDialog = false;
 
-		// Checkout failed mid-edit — clear the edit context so the NEXT
-		// checkout doesn't supersede the wrong row on a fresh, unrelated sale.
-		editingOfflineContext = null;
-
 		const errorContext = parseError(error);
+		if (isConnectionError(error)) {
+			errorContext.type = "warning";
+			errorContext.title = __("Connection lost while saving the bill");
+			errorContext.message = __(
+				"The server did not answer, so this bill may or may not be saved. Pay it again as usual: it will not be made twice."
+			);
+			errorContext.retryable = true;
+			confirmUnansweredSoon();
+		}
 		uiStore.showError(
 			errorContext.title || __("Error"),
 			errorContext.message || __("An unexpected error occurred"),
@@ -2911,6 +2920,72 @@ async function handlePaymentCompleted(paymentData) {
 		closePrintWindow(printWindow);
 	}
 }
+
+/**
+ * Bills sent online whose answer never came: ask the server whether it saved them. One still on
+ * screen is finished as a normal sale; any other is pointed out, as it may have been billed again.
+ */
+let confirmingUnanswered = false;
+async function confirmUnansweredBills() {
+	if (confirmingUnanswered || offlineStore.isOffline) return;
+	confirmingUnanswered = true;
+	try {
+		for (const bill of unconfirmedBills()) {
+			if (cartStore.isSubmitting) return; // being paid again right now: that settles it
+			let saved;
+			try {
+				saved = await call("pos_next.api.invoices.check_offline_invoice_synced", {
+					offline_id: bill.id,
+				});
+			} catch {
+				return; // still no connection
+			}
+			if (!saved?.synced) {
+				// Give a slow server time to finish before taking it as not saved
+				if (Date.now() - bill.at > 5 * 60 * 1000) removeUnconfirmed(bill.id);
+				continue;
+			}
+			removeUnconfirmed(bill.id);
+			if (cartStore.isCheckoutOnScreen(bill.id)) {
+				const draftId = cartStore.currentDraftId;
+				uiStore.clearError();
+				uiStore.showPaymentDialog = false;
+				rfidStore.reset();
+				cartStore.clearCart();
+				previousCartHash = "";
+				if (draftId) draftsStore.deleteDraft(draftId);
+				uiStore.showSuccess(saved.sales_invoice, bill.total, bill.total);
+			} else {
+				uiStore.showError(
+					__("Bill saved before the connection dropped"),
+					__("{0} ({1}) is on the server. If you billed the same sale again, cancel one of the two.", [
+						saved.sales_invoice,
+						formatCurrency(bill.total),
+					])
+				);
+			}
+		}
+	} finally {
+		confirmingUnanswered = false;
+	}
+}
+
+let unansweredTimer = null;
+function confirmUnansweredSoon() {
+	clearTimeout(unansweredTimer);
+	unansweredTimer = setTimeout(async () => {
+		await confirmUnansweredBills();
+		if (unconfirmedBills().length) confirmUnansweredSoon();
+	}, 15000);
+}
+watch(
+	() => offlineStore.isOffline,
+	(offline) => {
+		if (!offline) confirmUnansweredBills();
+	}
+);
+if (unconfirmedBills().length) confirmUnansweredSoon(); // left from before a reload
+onUnmounted(() => clearTimeout(unansweredTimer));
 
 function handleClearCart() {
 	if (cartStore.isEmpty) return;
@@ -3018,7 +3093,7 @@ async function handleOptionSelected(option) {
  * the closing totals. Sends them first; any that still cannot go keep the shift open.
  */
 async function offlineBillsBlockClosing() {
-	const left = await offlineStore.syncLeftoverBills();
+	const left = await offlineStore.handOverBills();
 	if (!left) return false;
 
 	showWarning(
@@ -3116,7 +3191,8 @@ async function holdCart() {
 		cartStore.appliedOffers,
 		cartStore.currentDraftId,
 		rfid,
-		cartStore.declinedOffers
+		cartStore.declinedOffers,
+		cartStore.checkoutState()
 	);
 	if (!savedDraft) {
 		await rfidStore.undoHold(rfid).catch((error) => log.error("Could not undo RFID hold", error));
@@ -3159,6 +3235,7 @@ async function handleLoadDraft(draft) {
 		cartStore.invoiceItems = draftData.items;
 		cartStore.setCustomer(draftData.customer);
 		cartStore.currentDraftId = draft.draft_id; // Set current draft ID
+		cartStore.restoreCheckout(draftData.checkout);
 
 		// Rebuild incremental cache to recalculate totals
 		cartStore.rebuildIncrementalCache();
@@ -3531,6 +3608,7 @@ async function handleEditOfflineInvoice(invoice) {
 			originalQueueId: invoice.id,
 			originalOfflineId: invoice.offline_id,
 		};
+		cartStore.adoptCheckout(invoice.offline_id);
 
 		showSuccess(__("Invoice loaded to cart for editing"));
 	} catch (error) {
@@ -3551,7 +3629,7 @@ async function handleDeleteOfflineInvoice(invoiceId) {
 }
 
 async function handleSyncClick() {
-	if (offlineStore.hasPendingInvoices) {
+	if (offlineStore.hasPendingInvoices || offlineStore.billsOnServer) {
 		await offlineStore.loadPendingInvoices();
 		uiStore.showOfflineInvoicesDialog = true;
 		return;
@@ -3574,7 +3652,14 @@ async function handleSyncAll() {
 			await itemsSelectorRef.value.loadItems();
 		}
 
-		if (result.failed > 0 && result.errors && result.errors.length > 0) {
+		await offlineStore.loadPendingInvoices();
+		if (result.stopped) {
+			showWarning(
+				__("Sending stopped: the server did not answer. {0} bill(s) are safe on this counter and go by themselves.", [
+					offlineStore.pendingInvoicesCount,
+				])
+			);
+		} else if (result.failed > 0 && result.errors && result.errors.length > 0) {
 			const firstError = result.errors[0];
 			const errorContext = parseError(firstError.error);
 

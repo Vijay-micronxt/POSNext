@@ -53,8 +53,24 @@
 								/>
 							</svg>
 						</template>
-						{{ __("Sync All") }}
+						{{
+							progress
+								? __("{0} / {1}", [progress.done + 1, progress.total])
+								: __("Sync All")
+						}}
 					</Button>
+				</div>
+
+				<!-- Handed over to the server -->
+				<div
+					v-if="billsOnServer > 0"
+					class="p-3 bg-blue-50 rounded-lg border border-blue-200 text-xs sm:text-sm text-blue-800"
+				>
+					{{
+						__("{0} more bill(s) are with the server and are being saved there. You can close the shift and switch off this counter.", [
+							billsOnServer,
+						])
+					}}
 				</div>
 
 				<!-- Loading State -->
@@ -88,7 +104,7 @@
 					class="flex flex-col gap-2 sm:flex flex-col gap-3 max-h-[60vh] sm:max-h-96 overflow-y-auto"
 				>
 					<div
-						v-for="invoice in invoices"
+						v-for="invoice in shownInvoices"
 						:key="invoice.id"
 						class="border border-gray-200 rounded-lg p-3 sm:p-4 hover:bg-gray-50 transition-colors"
 					>
@@ -454,6 +470,14 @@ const props = defineProps({
 		type: Boolean,
 		default: false,
 	},
+	billsOnServer: {
+		type: Number,
+		default: 0,
+	},
+	progress: {
+		type: Object,
+		default: null,
+	},
 	currency: {
 		type: String,
 		default: DEFAULT_CURRENCY,
@@ -476,6 +500,11 @@ const show = computed({
 
 const loading = ref(false);
 const invoices = ref([]);
+// Bills with a problem first; a whole day's queue is too long to draw
+const MAX_SHOWN = 100;
+const shownInvoices = computed(() =>
+	[...invoices.value].sort((a, b) => Boolean(b.error) - Boolean(a.error)).slice(0, MAX_SHOWN)
+);
 const selectedInvoice = ref(null);
 const showDetails = ref(false);
 const showDeleteConfirm = ref(false);

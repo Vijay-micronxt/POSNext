@@ -17,6 +17,8 @@
   "column_break_7",
   "pos_profile",
   "user",
+  "waiting_for_offline_bills",
+  "waiting_note",
   "section_break_12",
   "pos_transactions",
   "section_break_9",
@@ -196,11 +198,30 @@
   {
    "fieldname": "section_break_if3m1",
    "fieldtype": "Section Break"
+  },
+  {
+   "default": "0",
+   "depends_on": "waiting_for_offline_bills",
+   "description": "The cashier has closed the shift. The server submits this by itself once the offline bills of the shift are saved.",
+   "fieldname": "waiting_for_offline_bills",
+   "fieldtype": "Check",
+   "in_standard_filter": 1,
+   "label": "Waiting For Offline Bills",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "depends_on": "waiting_for_offline_bills",
+   "fieldname": "waiting_note",
+   "fieldtype": "Small Text",
+   "label": "Waiting Note",
+   "no_copy": 1,
+   "read_only": 1
   }
  ],
  "is_submittable": 1,
  "links": [],
- "modified": "2026-06-03 15:54:11.316195",
+ "modified": "2026-12-07 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "POS Next",
  "name": "POS Closing Shift",

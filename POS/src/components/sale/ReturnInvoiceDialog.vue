@@ -1279,6 +1279,7 @@ import {
 } from "@/utils/currency";
 import { getInvoiceStatusColor } from "@/utils/invoice";
 import { offlineReturnableBills, prepareOfflineReturn } from "@/utils/offline/counterData";
+import { addUnconfirmed, createCheckoutId, isConnectionError, removeUnconfirmed } from "@/utils/checkoutId";
 import { offlineWorker } from "@/utils/offline/workerClient";
 import { usePOSSyncStore } from "@/stores/posSync";
 import ReturnWithoutInvoiceDialog from "./ReturnWithoutInvoiceDialog.vue";
@@ -1441,6 +1442,7 @@ function applyPreparedReturn(data) {
 		// Store the complete return document from make_sales_return.
 		// This includes sales_team entries needed for commission reversal.
 		preparedReturnDoc.value = data;
+		returnId.reset();
 
 		// The API returns original invoice data in _original_invoice for reference
 		const origInvoice = data._original_invoice || {};
@@ -1542,7 +1544,7 @@ const createReturnResource = createResource({
 	makeParams() {
 		// Return in the correct format: invoice as JSON string
 		return {
-			invoice: JSON.stringify(buildReturnData()),
+			invoice: JSON.stringify(withReturnId(buildReturnData())),
 			data: JSON.stringify({}),
 		};
 	},
@@ -1559,7 +1561,11 @@ const createReturnResource = createResource({
 	},
 	onError(error) {
 		isSubmitting.value = false;
-		const errorMsg = extractErrorMessage(error);
+		let errorMsg = extractErrorMessage(error);
+		if (isConnectionError(error)) {
+			addUnconfirmed(returnId.id, -returnTotal.value);
+			errorMsg = __("The server did not answer. Try again: the return will not be made twice.");
+		}
 		submitError.value = errorMsg;
 		console.error("Error creating return - full error object:", error);
 		openErrorDialog(errorMsg);
@@ -1569,6 +1575,8 @@ const createReturnResource = createResource({
 function onReturnCreated(data) {
 	submitError.value = "";
 	isSubmitting.value = false;
+	removeUnconfirmed(returnId.id);
+	returnId.reset();
 	emit("return-created", data);
 
 	// Reload the invoice list to remove fully returned invoices
@@ -1586,7 +1594,7 @@ function onReturnCreated(data) {
 
 /** No connection: the return waits in the offline queue and is made when the counter syncs. */
 async function saveReturnOffline() {
-	const invoiceData = buildReturnData();
+	const invoiceData = withReturnId(buildReturnData());
 	if (!invoiceData.items.length) throw new Error(__("Select items to return"));
 	const saved = await offlineWorker.saveOfflineInvoice(invoiceData);
 	await syncStore.updatePendingCount();
@@ -1597,6 +1605,13 @@ async function saveReturnOffline() {
 		return_against: invoiceData.return_against,
 		grand_total: -returnTotal.value,
 	});
+}
+
+// Same id on every try while this return is open, so a lost answer cannot refund twice
+const returnId = createCheckoutId();
+function withReturnId(data) {
+	const { offline_id, cart_changed } = returnId.begin(data);
+	return { ...data, offline_id, cart_changed };
 }
 
 /** The return as submit_invoice takes it. */
@@ -1815,6 +1830,7 @@ const filterInvoicesByTerm = (invoices, searchTerm) => {
 	return invoices.filter(
 		(invoice) =>
 			invoice.name.toLowerCase().includes(term) ||
+			invoice.receipt_no?.toLowerCase().includes(term) ||
 			invoice.customer_name?.toLowerCase().includes(term) ||
 			invoice.contact_mobile?.toLowerCase().includes(term)
 	);

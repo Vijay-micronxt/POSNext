@@ -32,7 +32,7 @@
 export class CoalescingMutex {
 	/**
 	 * @param {Object} options - Configuration options
-	 * @param {number} options.timeout - Timeout in milliseconds (default: 60000)
+	 * @param {number} options.timeout - Timeout in milliseconds (default: 60000), 0 for none
 	 * @param {string} options.name - Optional name for debugging
 	 */
 	constructor(options = {}) {
@@ -85,6 +85,7 @@ export class CoalescingMutex {
 	 * @private
 	 */
 	async _executeWithTimeout(fn) {
+		if (!this._timeout) return fn();
 		return new Promise((resolve, reject) => {
 			const timeoutId = setTimeout(() => {
 				reject(new Error(`${this._name}: Operation timed out after ${this._timeout}ms`));

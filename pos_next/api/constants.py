@@ -25,6 +25,7 @@ POS_SETTINGS_FIELDS = [
 	"max_discount_allowed",
 	"round_up_payable",
 	"payable_rounding_step",
+	"bulk_offline_sync",
 	"allow_credit_sale",
 	"allow_customer_credit_payment",
 	"apply_customer_credit_by_default",
@@ -59,6 +60,7 @@ DEFAULT_POS_SETTINGS = {
 	"max_discount_allowed": 0,
 	"round_up_payable": 0,
 	"payable_rounding_step": "10",
+	"bulk_offline_sync": 0,
 	"disable_rounded_total": 0,  # Derived from POS Profile
 	"allow_credit_sale": 0,
 	"allow_customer_credit_payment": 0,

@@ -20,6 +20,8 @@ import {
 	cachePaymentMethodsFromServer,
 	cacheSalesPersonsFromServer,
 	syncOfflineInvoices,
+	checkBillsOnServer,
+	countBillsOnlyHere,
 	cacheInvoiceHistory,
 	cacheUnpaidInvoices,
 	cacheUnpaidSummary,
@@ -30,6 +32,7 @@ import { offlineState } from "@/utils/offline/offlineState";
 import { offlineWorker } from "@/utils/offline/workerClient";
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
+import { usePOSSettingsStore } from "./posSettings";
 
 const log = logger.create("POSSync");
 
@@ -46,6 +49,12 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 
 	/** Whether a sync operation is in progress */
 	const isSyncing = ref(false);
+
+	/** How far the running sync is: { done, total }, null when none runs */
+	const syncProgress = ref(null);
+
+	/** Bills handed over to the server that it has not saved as invoices yet */
+	const billsOnServer = ref(0);
 
 	/** Current connection quality metrics */
 	const connectionQuality = ref(offlineState.getConnectionQuality());
@@ -116,23 +125,50 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 	 * Sync pending invoices to the server
 	 * @throws {Error} If called while offline
 	 */
-	async function syncPending() {
+	async function syncPending(options = {}) {
 		if (isOffline.value) {
 			throw new Error("Cannot sync while offline");
 		}
 
 		isSyncing.value = true;
 		try {
-			const result = await syncOfflineInvoices();
-			await updatePendingCount();
-			return result;
+			return await syncOfflineInvoices({
+				bulk: usePOSSettingsStore().bulkOfflineSync,
+				...options,
+				onProgress(progress) {
+					syncProgress.value = progress;
+					updatePendingCount();
+				},
+			});
 		} catch (error) {
 			log.error("Failed to sync invoices", error);
 			throw error;
 		} finally {
 			isSyncing.value = false;
+			syncProgress.value = null;
+			await updatePendingCount();
+			await updateBillsOnServer();
 		}
 	}
+
+	async function updateBillsOnServer() {
+		try {
+			billsOnServer.value = await checkBillsOnServer();
+			await updatePendingCount();
+		} catch (error) {
+			log.warn("Could not ask the server about its offline bills", error);
+		}
+	}
+	setInterval(() => {
+		if (!isOffline.value && !isSyncing.value) updateBillsOnServer();
+	}, 20000);
+
+	// A run cut short by a brief drop, which never showed as offline, is taken up again by itself.
+	// Bills the server keeps refusing wait for the cashier.
+	setInterval(() => {
+		if (isOffline.value || isSyncing.value || !pendingInvoicesCount.value) return;
+		syncPending({ skipFailed: true }).catch(() => {});
+	}, 60000);
 
 	/**
 	 * Get all pending invoices from the worker
@@ -146,6 +182,11 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 	 * @param {string} id - Invoice ID to delete
 	 */
 	async function deletePending(id) {
+		const row = (await getPending()).find((inv) => inv.id === id);
+		if (row?.on_server) {
+			if (isOffline.value) throw new Error(__("Connect to delete a bill the server also has"));
+			await call("pos_next.api.offline_bills.discard", { offline_id: row.offline_id });
+		}
 		await offlineWorker.deleteOfflineInvoice(id);
 		await updatePendingCount();
 	}
@@ -233,8 +274,11 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 
 			if (result.success > 0) {
 				showSuccess(__("{0} invoice(s) synced successfully", [result.success]));
-				await loadPendingInvoices();
 			}
+			if (result.uploaded > 0) {
+				showSuccess(__("{0} bill(s) sent. The server is saving them.", [result.uploaded]));
+			}
+			await loadPendingInvoices();
 
 			return result;
 		} catch (error) {
@@ -271,6 +315,18 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 			log.error("Sending leftover offline bills failed", error);
 		}
 		return pendingInvoicesCount.value;
+	}
+
+	/**
+	 * Before the shift is closed: get every bill off this counter.
+	 * @returns {Promise<number>} Bills only this counter still has
+	 */
+	async function handOverBills() {
+		const left = await syncLeftoverBills();
+		if (!left || isOffline.value || !usePOSSettingsStore().bulkOfflineSync) return left;
+		// Those refused one by one too: the server keeps them for a manager
+		await syncPending({ handOver: true });
+		return countBillsOnlyHere();
 	}
 
 	/**
@@ -462,6 +518,8 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 		isOffline,
 		pendingInvoicesCount,
 		isSyncing,
+		syncProgress,
+		billsOnServer,
 		pendingInvoicesList,
 
 		// Computed
@@ -474,6 +532,7 @@ export const usePOSSyncStore = defineStore("posSync", () => {
 		deleteOfflineInvoice,
 		syncAllPending,
 		syncLeftoverBills,
+		handOverBills,
 		preloadDataForOffline,
 		checkOfflineCacheAvailability,
 		checkCacheReady,
