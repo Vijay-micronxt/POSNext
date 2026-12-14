@@ -18,6 +18,7 @@ export const usePOSSettingsStore = defineStore("posSettings", () => {
 		max_discount_allowed: 0,
 		round_up_payable: 0, // Round a discounted bill's payable up (see posCart)
 		payable_rounding_step: "10",
+		bulk_offline_sync: 0, // Many offline bills go in packets (see utils/offline/sync)
 		use_percentage_discount: 0,
 		allow_user_to_edit_additional_discount: 0,
 		allow_user_to_edit_item_discount: 1, // Allow item-level discounts
@@ -93,6 +94,7 @@ export const usePOSSettingsStore = defineStore("posSettings", () => {
 	const usePercentageDiscount = computed(() => Boolean(settings.value.use_percentage_discount));
 	// A discounted bill is paid in a round figure: payable rounded up to the next step
 	const roundUpPayable = computed(() => Boolean(Number(settings.value.round_up_payable)));
+	const bulkOfflineSync = computed(() => Boolean(Number(settings.value.bulk_offline_sync)));
 	const payableRoundingStep = computed(
 		() => Number.parseFloat(settings.value.payable_rounding_step) || 10
 	);
@@ -257,6 +259,7 @@ export const usePOSSettingsStore = defineStore("posSettings", () => {
 			max_discount_allowed: 0,
 			round_up_payable: 0,
 			payable_rounding_step: "10",
+			bulk_offline_sync: 0,
 			use_percentage_discount: 0,
 			allow_user_to_edit_additional_discount: 0,
 			allow_user_to_edit_item_discount: 1,
@@ -376,6 +379,7 @@ export const usePOSSettingsStore = defineStore("posSettings", () => {
 		usePercentageDiscount,
 		roundUpPayable,
 		payableRoundingStep,
+		bulkOfflineSync,
 		allowAdditionalDiscount,
 		allowItemDiscount,
 		allowUserToEditRate,

@@ -33,6 +33,23 @@
 						</p>
 					</div>
 
+					<!-- Offline bills the server has not saved yet -->
+					<div
+						v-if="closingData.offline_pending?.count"
+						class="rounded-lg bg-blue-50 border border-blue-300 p-3 text-xs md:text-sm text-blue-800"
+					>
+						{{
+							shouldShowSummary
+								? __("{0} offline bill(s) worth {1} are still being saved by the server. They are counted in the amounts below (their tax is not yet). You can close now: the final closing entry is made by itself.", [
+										closingData.offline_pending.count,
+										formatCurrency(closingData.offline_pending.total),
+								  ])
+								: __("{0} offline bill(s) are still being saved by the server. You can close now: the final closing entry is made by itself.", [
+										closingData.offline_pending.count,
+								  ])
+						}}
+					</div>
+
 					<!-- Shift Summary Header (hidden in entry mode when hideExpectedAmount is enabled) -->
 					<div
 						v-if="shouldShowSummary"
@@ -1019,6 +1036,7 @@ const eodPrintFailed = ref(null);
 const retryPrintLoading = ref(false);
 const showIdleWarning = ref(false);
 let _idleWarningTimer = null;
+let closedWaiting = false; // closed, the final entry comes when the offline bills are saved
 
 // Watch dialog open state
 watch(open, async (isOpen) => {
@@ -1135,9 +1153,19 @@ async function submitClosing() {
 		// Submit to server
 		const result = await submitResource.submit({ closing_shift: closingData.value });
 		const closingShiftName = result?.name ?? submitResource.data?.name;
+		closedWaiting = (result ?? submitResource.data)?.status === "waiting";
 		// EOD report goes to a thermal printer via QZ Tray — only attempt it
 		// when silent printing is enabled, otherwise there is no printer to hit
-		if (closingShiftName && silentPrint.value) {
+		// A shift waiting for its offline bills has no final report yet
+		if (closedWaiting) {
+			if (silentPrint.value) {
+				showWarning(
+					__("Print the EOD report later from POS Closing Shift {0}, when it is final.", [
+						closingShiftName,
+					])
+				);
+			}
+		} else if (closingShiftName && silentPrint.value) {
 			try {
 				await printEODReport(closingShiftName);
 				eodPrintFailed.value = null;
@@ -1159,7 +1187,7 @@ async function submitClosing() {
 			}
 		} else {
 			// Normal mode: close immediately
-			emit("shift-closed");
+			emit("shift-closed", { waiting: closedWaiting });
 			closeDialog();
 		}
 	} catch (error) {
@@ -1189,7 +1217,7 @@ async function retryEodPrint() {
 function closeDialog() {
 	// Emit shift-closed event if we're closing from success report
 	if (showSuccessReport.value) {
-		emit("shift-closed");
+		emit("shift-closed", { waiting: closedWaiting });
 	}
 
 	open.value = false;

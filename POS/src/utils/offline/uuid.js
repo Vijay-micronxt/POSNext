@@ -28,3 +28,10 @@ export const generateUUID = () => {
  * @returns {string} Unique offline ID
  */
 export const generateOfflineId = () => `pos_offline_${generateUUID()}`;
+
+/** What a receipt printed offline shows as its number, e.g. OFF-1A2B3C4D. The return search finds the bill by it. */
+export function offlineReceiptNo(offlineId) {
+	const id = String(offlineId || "");
+	if (!id.startsWith("pos_offline_")) return id;
+	return `OFF-${id.slice("pos_offline_".length, "pos_offline_".length + 8).toUpperCase()}`;
+}

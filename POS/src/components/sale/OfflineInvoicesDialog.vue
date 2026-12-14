@@ -53,8 +53,24 @@
 								/>
 							</svg>
 						</template>
-						{{ __("Sync All") }}
+						{{
+							progress
+								? __("{0} / {1}", [progress.done + 1, progress.total])
+								: __("Sync All")
+						}}
 					</Button>
+				</div>
+
+				<!-- Handed over to the server -->
+				<div
+					v-if="billsOnServer > 0"
+					class="p-3 bg-blue-50 rounded-lg border border-blue-200 text-xs sm:text-sm text-blue-800"
+				>
+					{{
+						__("{0} more bill(s) are with the server and are being saved there. You can close the shift and switch off this counter.", [
+							billsOnServer,
+						])
+					}}
 				</div>
 
 				<!-- Loading State -->
@@ -88,7 +104,7 @@
 					class="flex flex-col gap-2 sm:flex flex-col gap-3 max-h-[60vh] sm:max-h-96 overflow-y-auto"
 				>
 					<div
-						v-for="invoice in invoices"
+						v-for="invoice in shownInvoices"
 						:key="invoice.id"
 						class="border border-gray-200 rounded-lg p-3 sm:p-4 hover:bg-gray-50 transition-colors"
 					>
@@ -100,8 +116,18 @@
 									<h4
 										class="font-semibold text-gray-900 text-sm sm:text-base truncate"
 									>
-										{{ invoice.data.customer || __("Walk-in Customer") }}
+										{{ customerLabel(invoice) }}
 									</h4>
+									<span
+										v-if="invoice.data?.is_return"
+										class="text-[10px] sm:text-xs px-2 py-0.5 sm:py-1 bg-orange-100 text-orange-800 rounded-full flex-shrink-0"
+									>
+										{{
+											invoice.data.return_against
+												? __("Return of {0}", [invoice.data.return_against])
+												: __("Return without bill")
+										}}
+									</span>
 									<span
 										v-if="invoice.retry_count > 0"
 										class="text-[10px] sm:text-xs px-2 py-0.5 sm:py-1 bg-red-100 text-red-700 rounded-full flex-shrink-0"
@@ -120,6 +146,12 @@
 										{{ __("Printed") }}
 									</span>
 								</div>
+								<p
+									v-if="invoice.error"
+									class="mt-2 whitespace-pre-line rounded-md bg-red-50 px-2 py-1.5 text-xs text-red-700"
+								>
+									{{ invoice.error }}
+								</p>
 								<div
 									class="mt-2 flex flex-col gap-1 text-xs sm:text-sm text-gray-600"
 								>
@@ -128,7 +160,7 @@
 											__("{0} items", [invoice.data.items?.length || 0])
 										}}</span>
 										<span class="font-semibold text-gray-900">
-											{{ formatCurrency(invoice.data.grand_total || 0) }}
+											{{ formatCurrency(invoiceTotal(invoice)) }}
 										</span>
 										<span class="text-[10px] sm:text-xs text-gray-500">
 											{{ formatDate(invoice.timestamp) }}
@@ -156,6 +188,7 @@
 								class="flex items-center justify-end sm:justify-start gap-1 sm:gap-2"
 							>
 								<button
+									v-if="!invoice.data?.is_return"
 									@click="editInvoice(invoice)"
 									:disabled="isSyncing || invoice.data?.was_printed"
 									class="p-1.5 sm:p-2 hover:bg-blue-50 rounded-lg transition-colors touch-manipulation disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
@@ -272,7 +305,7 @@
 						{{ __("Customer") }}
 					</h4>
 					<p class="text-sm sm:text-base">
-						{{ selectedInvoice.data.customer || __("Walk-in Customer") }}
+						{{ customerLabel(selectedInvoice) }}
 					</p>
 				</div>
 
@@ -322,7 +355,7 @@
 						class="flex justify-between font-semibold text-base sm:text-lg pt-2 border-t"
 					>
 						<span>{{ __("Grand Total") }}</span>
-						<span>{{ formatCurrency(selectedInvoice.data.grand_total || 0) }}</span>
+						<span>{{ formatCurrency(invoiceTotal(selectedInvoice)) }}</span>
 					</div>
 				</div>
 
@@ -437,6 +470,14 @@ const props = defineProps({
 		type: Boolean,
 		default: false,
 	},
+	billsOnServer: {
+		type: Number,
+		default: 0,
+	},
+	progress: {
+		type: Object,
+		default: null,
+	},
 	currency: {
 		type: String,
 		default: DEFAULT_CURRENCY,
@@ -459,6 +500,11 @@ const show = computed({
 
 const loading = ref(false);
 const invoices = ref([]);
+// Bills with a problem first; a whole day's queue is too long to draw
+const MAX_SHOWN = 100;
+const shownInvoices = computed(() =>
+	[...invoices.value].sort((a, b) => Boolean(b.error) - Boolean(a.error)).slice(0, MAX_SHOWN)
+);
 const selectedInvoice = ref(null);
 const showDetails = ref(false);
 const showDeleteConfirm = ref(false);
@@ -512,8 +558,22 @@ function viewDetails(invoice) {
 	showDetails.value = true;
 }
 
+/** A customer added offline shows by name, not by its temporary id. */
+function customerLabel(invoice) {
+	const d = invoice.data || {};
+	return d.offline_customer?.customer_name || d.customer || __("Walk-in Customer");
+}
+
+/** A return keeps no total of its own: its rows give it (negative). */
+function invoiceTotal(invoice) {
+	const d = invoice.data || {};
+	if (d.grand_total) return d.grand_total;
+	return (d.items || []).reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0);
+}
+
 function editInvoice(invoice) {
 	if (props.isSyncing) return;
+	if (invoice.data?.is_return) return;
 	if (invoice.data?.was_printed) return;
 	emit("edit-invoice", invoice);
 	show.value = false;

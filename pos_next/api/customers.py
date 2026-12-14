@@ -3,8 +3,11 @@ POS Next Customer API
 Handles customer search, creation, and management for POS operations
 """
 
+import json
+
 import frappe
 from frappe import _
+from frappe.utils import cstr
 
 
 @frappe.whitelist()
@@ -281,3 +284,62 @@ def get_customer_details(customer):
 		frappe.throw(_("Customer is required"))
 
 	return frappe.get_cached_doc("Customer", customer).as_dict()
+
+
+# Customers added at a counter with no connection carry a temporary id until they sync
+OFFLINE_CUSTOMER_PREFIX = "pos_offline_cust_"
+OFFLINE_CUSTOMER_FIELDS = (
+	"customer_name",
+	"mobile_no",
+	"email_id",
+	"customer_group",
+	"territory",
+	"custom_governorate",
+	"custom_district",
+	"custom_date_of_birth",
+	"custom_anniversary_date",
+)
+
+
+@frappe.whitelist()
+def create_offline_customer(offline_id, customer, pos_profile=None, company=None):
+	"""Make the customer a counter added while offline. Safe to call again for the same offline_id."""
+	if isinstance(customer, str):
+		customer = json.loads(customer)
+	name = resolve_offline_customer(offline_id, customer, pos_profile, company)
+	return frappe.get_doc("Customer", name).as_dict()
+
+
+def attach_offline_customer(invoice):
+	"""An offline bill made out to a customer added offline: put the real customer on it."""
+	details = invoice.pop("offline_customer", None)
+	customer = invoice.get("customer") or ""
+	if not customer.startswith(OFFLINE_CUSTOMER_PREFIX):
+		return
+	if not details:
+		frappe.throw(_("This bill is for a customer added offline whose details are missing. Pick the customer again."))
+	invoice["customer"] = resolve_offline_customer(customer, details, invoice.get("pos_profile"), invoice.get("company"))
+
+
+def resolve_offline_customer(offline_id, details, pos_profile=None, company=None):
+	"""The customer made for this offline id, else one with the same mobile number, else a new one."""
+	if not cstr(offline_id).startswith(OFFLINE_CUSTOMER_PREFIX):
+		frappe.throw(_("Not an offline customer id: {0}").format(offline_id))
+	details = frappe._dict(details or {})
+	marker = _("Added at the POS counter while offline ({0})").format(offline_id)
+	made = frappe.db.get_value("Comment", {"reference_doctype": "Customer", "comment_type": "Info",
+		"content": marker}, "reference_name")
+	if made and frappe.db.exists("Customer", made):
+		return made
+
+	mobile = cstr(details.mobile_no).strip()
+	if mobile:
+		same = frappe.db.get_value("Customer", {"mobile_no": mobile, "disabled": 0}, "name", order_by="creation asc")
+		if same:
+			return same
+
+	kwargs = {k: details.get(k) for k in OFFLINE_CUSTOMER_FIELDS if details.get(k)}
+	doc = create_customer(pos_profile=pos_profile, company=company, **kwargs)
+	frappe.get_doc({"doctype": "Comment", "comment_type": "Info", "reference_doctype": "Customer",
+		"reference_name": doc["name"], "content": marker}).insert(ignore_permissions=True)
+	return doc["name"]

@@ -186,10 +186,15 @@ doc_events = {
 # ---------------
 
 scheduler_events = {
+	"cron": {
+		# Safety net: the uploads start the work themselves
+		"*/5 * * * *": ["pos_next.api.offline_bills.start_if_needed"],
+	},
 	"hourly": [
 		"pos_next.tasks.branding_monitor.monitor_branding_integrity",
 	],
 	"daily": [
+		"pos_next.api.offline_bills.clear_old_payloads",
 		"pos_next.tasks.cleanup_expired_promotions.cleanup_expired_promotions",
 		"pos_next.tasks.branding_monitor.validate_all_active_sessions",
 	],
@@ -225,6 +230,8 @@ scheduler_events = {
 # -----------------------------------------------------------
 
 # ignore_links_on_delete = ["Communication", "ToDo"]
+# Every POS bill has a sync record now: it must not stop a cancelled bill from being deleted
+ignore_links_on_delete = ["Offline Invoice Sync", "POS Offline Bill"]
 
 # Request Events
 # ----------------

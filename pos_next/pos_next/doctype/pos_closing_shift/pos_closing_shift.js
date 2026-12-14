@@ -20,7 +20,7 @@ frappe.ui.form.on("POS Closing Shift", {
 			return { filters: { status: "Open", docstatus: 1 } };
 		});
 
-		if (frm.doc.docstatus === 0)
+		if (frm.doc.docstatus === 0 && !frm.doc.waiting_for_offline_bills)
 			frm.set_value("period_end_date", frappe.datetime.now_datetime());
 		if (frm.doc.docstatus === 1) set_html_data(frm);
 	},

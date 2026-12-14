@@ -375,7 +375,11 @@ async function getOfflineInvoiceCount() {
 
 		const count = await db
 			.table("invoice_queue")
-			.filter((invoice) => invoice.synced === false && !invoice.superseded)
+			// Bills the server has taken over are not the counter's to send or change any more
+			.filter(
+				(invoice) =>
+					invoice.synced === false && !invoice.superseded && invoice.on_server !== "queued"
+			)
 			.count();
 		return count;
 	} catch (error) {
@@ -403,7 +407,11 @@ async function getOfflineInvoices() {
 
 		const invoices = await db
 			.table("invoice_queue")
-			.filter((invoice) => invoice.synced === false && !invoice.superseded)
+			// Bills the server has taken over are not the counter's to send or change any more
+			.filter(
+				(invoice) =>
+					invoice.synced === false && !invoice.superseded && invoice.on_server !== "queued"
+			)
 			.toArray();
 		return invoices;
 	} catch (error) {
@@ -421,18 +429,41 @@ async function saveOfflineInvoice(invoiceData) {
 			throw new Error("Cannot save empty invoice");
 		}
 
-		// Generate unique offline_id for deduplication
-		const offlineId = generateOfflineId();
+		// The cart's own id when it has one: a try to save this bill online may have reached the server
+		const offlineId = invoiceData.offline_id || generateOfflineId();
 
 		// Store offline_id in the invoice data for server-side tracking
 		invoiceData.offline_id = offlineId;
 
-		const id = await db.table("invoice_queue").add({
-			offline_id: offlineId,
-			data: invoiceData,
-			timestamp: Date.now(),
-			synced: false,
-			retry_count: 0,
+		const queue = db.table("invoice_queue");
+		const id = await db.transaction("rw", queue, async () => {
+			const row = await queue.where("offline_id").equals(offlineId).first();
+			if (!row) {
+				return queue.add({
+					offline_id: offlineId,
+					data: invoiceData,
+					timestamp: Date.now(),
+					synced: false,
+					retry_count: 0,
+				});
+			}
+			if (row.synced) {
+				throw new Error(`This bill was already sent to the server as ${row.server_invoice}.`);
+			}
+			if (row.on_server === "queued") {
+				throw new Error("This bill was already sent to the server and is being saved there.");
+			}
+			// A queued bill edited (or saved twice): same bill, same id, same day. The old one is kept for audit.
+			await queue.update(row.id, {
+				data: invoiceData,
+				history: [...(row.history || []), { data: row.data, replaced_at: Date.now() }],
+				retry_count: 0,
+				sync_failed: false,
+				error: null,
+				superseded: false,
+				on_server: null,
+			});
+			return row.id;
 		});
 
 		// NOTE: We don't update local stock here because:

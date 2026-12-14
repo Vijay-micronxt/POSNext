@@ -65,6 +65,15 @@ class POSClosingShift(Document):
 			)
 		self.update_payment_reconciliation()
 
+	def before_submit(self):
+		from pos_next.api.offline_bills import has_open_bills
+
+		if has_open_bills(self.pos_opening_shift):
+			frappe.throw(
+				_("Offline bills of this shift are not saved yet. See POS Offline Bill."),
+				title=_("Offline bills pending"),
+			)
+
 	def update_payment_reconciliation(self):
 		# update the difference values in Payment Reconciliation child table
 		# get default precision for site
@@ -520,6 +529,38 @@ def _process_invoice(invoice, invoice_field, company_currency, cash_mode, paymen
 	return transaction
 
 
+def _load_shift_invoices(pos_opening_shift, doctype):
+	"""What _process_invoice needs of every bill of the shift, in three queries: a big shop makes
+	thousands of bills a day, too many to load one document at a time."""
+	invoices = frappe.get_all(
+		doctype,
+		filters={"docstatus": 1, "posa_pos_opening_shift": pos_opening_shift},
+		fields=[
+			"name", "posting_date", "customer", "currency", "conversion_rate", "is_return", "return_against",
+			"grand_total", "base_grand_total", "net_total", "base_net_total", "total_qty",
+			"change_amount", "base_change_amount",
+		],
+		order_by="creation",
+	)
+	by_name = {inv.name: inv for inv in invoices}
+	for inv in invoices:
+		inv.payments, inv.taxes = [], []
+	for table, child, fields in (
+		("payments", "Sales Invoice Payment", "c.mode_of_payment, c.amount, c.base_amount"),
+		("taxes", "Sales Taxes and Charges", "c.account_head, c.rate, c.tax_amount, c.base_tax_amount"),
+	):
+		for row in frappe.db.sql(
+			f"""select c.parent, {fields} from `tab{child}` c join `tab{doctype}` p on p.name = c.parent
+			where c.parenttype = %s and p.docstatus = 1 and p.posa_pos_opening_shift = %s
+			order by c.parent, c.idx""",
+			(doctype, pos_opening_shift),
+			as_dict=True,
+		):
+			if row.parent in by_name:
+				by_name[row.parent][table].append(row)
+	return invoices
+
+
 @frappe.whitelist()
 def make_closing_shift_from_opening(opening_shift):
 	opening_shift = json.loads(opening_shift)
@@ -574,10 +615,21 @@ def make_closing_shift_from_opening(opening_shift):
 		)
 
 	# Process invoices
-	invoices = get_pos_invoices(opening_shift.get("name"), doctype)
-	for invoice in invoices:
+	for invoice in _load_shift_invoices(opening_shift.get("name"), doctype):
 		txn = _process_invoice(invoice, invoice_field, company_currency, cash_mode, payments, taxes, summary)
 		pos_transactions.append(txn)
+
+	# Bills made offline that the server has but has not saved as invoices yet: counted, not listed
+	from pos_next.api.offline_bills import pending_as_invoices
+
+	offline_pending = {"count": 0, "total": 0}
+	pending_taxes = []
+	for invoice in pending_as_invoices(opening_shift.get("name")):
+		txn = _process_invoice(
+			invoice, invoice_field, company_currency, cash_mode, payments, pending_taxes, summary
+		)
+		offline_pending["count"] += 0 if invoice.part_of_bill else 1
+		offline_pending["total"] += flt(txn.grand_total)
 
 	# Process payment entries
 	pos_payments_table = []
@@ -621,6 +673,7 @@ def make_closing_shift_from_opening(opening_shift):
 			"returns_count": summary["returns_count"],
 			"sales_total": summary["sales_total"],
 			"sales_count": summary["sales_count"],
+			"offline_pending": offline_pending,
 			"pos_transactions": pos_transactions,  # Include return info for display
 		}
 	)

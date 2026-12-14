@@ -44,7 +44,8 @@ export const usePOSDraftsStore = defineStore("posDrafts", () => {
 		appliedOffers = [],
 		draftId = null,
 		rfid = null,
-		declinedOffers = []
+		declinedOffers = [],
+		checkout = null
 	) {
 		if (invoiceItems.length === 0) {
 			showWarning(__("Cannot save an empty cart as draft"));
@@ -61,6 +62,8 @@ export const usePOSDraftsStore = defineStore("posDrafts", () => {
 				rfid,
 				// Offers the cashier removed from this bill stay removed on resume
 				declined_offers: declinedOffers,
+				// A try to save this bill may have reached the server: it keeps its id
+				checkout,
 			};
 
 			let savedDraft;
@@ -92,6 +95,7 @@ export const usePOSDraftsStore = defineStore("posDrafts", () => {
 				applied_offers: draft.applied_offers || [], // Restore applied offers
 				rfid: draft.rfid || null,
 				declined_offers: draft.declined_offers || [],
+				checkout: draft.checkout || null,
 			};
 		} catch (error) {
 			console.error("Error loading draft:", error);

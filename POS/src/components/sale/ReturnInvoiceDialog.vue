@@ -18,9 +18,14 @@
 						<h4 class="text-sm font-bold text-amber-900">{{ __("Offline Mode") }}</h4>
 						<p class="text-xs text-amber-700 mt-1">
 							{{
-								__(
-									"Return invoices cannot be processed while offline. Please connect to the internet to search for invoices and create returns."
-								)
+								offlineBuiltAt
+									? __(
+											"Bills from the list this counter saved {0}. The return is saved on this counter and sent when it connects.",
+											[offlineBuiltAt]
+									  )
+									: __(
+											"This counter has no saved list of bills yet, so returns against a bill need a connection. Returns without a bill still work."
+									  )
 							}}
 						</p>
 					</div>
@@ -44,17 +49,10 @@
 									ref="invoiceSearchInput"
 									v-model="invoiceListFilter"
 									type="text"
-									:placeholder="
-										isOffline
-											? __('Search unavailable offline')
-											: __('Search by invoice, customer, or mobile...')
-									"
-									:disabled="isOffline"
+									:placeholder="__('Search by invoice, customer, or mobile...')"
 									:class="[
 										'w-full ps-10 pe-10 py-2 border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500',
-										isOffline
-											? 'bg-gray-100 border-gray-200 text-gray-400 cursor-not-allowed'
-											: 'border-gray-300',
+										'border-gray-300',
 									]"
 									@input="onSearchInput"
 									@keydown.down.prevent="navigateSuggestion(1)"
@@ -175,7 +173,6 @@
 						<Button
 							v-if="settingsStore.allowReturnWithoutInvoice"
 							variant="outline"
-							:disabled="isOffline"
 							@click="showWithoutInvoice = true"
 						>
 							<template #prefix><FeatherIcon name="file-minus" class="w-4 h-4" /></template>
@@ -304,7 +301,11 @@
 									{{ __("No connection") }}
 								</p>
 								<p class="text-xs text-gray-500 text-center">
-									{{ __("Connect to the internet to load invoices") }}
+									{{
+										offlineBuiltAt
+											? __("No bill in the saved list matches")
+											: __("Connect to the internet to load invoices")
+									}}
 								</p>
 							</template>
 							<!-- Online Empty State -->
@@ -1277,6 +1278,10 @@ import {
 	roundCurrency,
 } from "@/utils/currency";
 import { getInvoiceStatusColor } from "@/utils/invoice";
+import { offlineReturnableBills, prepareOfflineReturn } from "@/utils/offline/counterData";
+import { addUnconfirmed, createCheckoutId, isConnectionError, removeUnconfirmed } from "@/utils/checkoutId";
+import { offlineWorker } from "@/utils/offline/workerClient";
+import { usePOSSyncStore } from "@/stores/posSync";
 import ReturnWithoutInvoiceDialog from "./ReturnWithoutInvoiceDialog.vue";
 import { Button, Dialog, FeatherIcon, createResource } from "frappe-ui";
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
@@ -1284,6 +1289,9 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 const { showSuccess, showError, showWarning } = useToast();
 const { isOffline } = useOfflineStatus();
 const settingsStore = usePOSSettingsStore();
+const syncStore = usePOSSyncStore();
+// When the saved list of bills used offline was made (empty: none saved)
+const offlineBuiltAt = ref("");
 
 // ============================================
 // Constants (hoisted for performance)
@@ -1429,91 +1437,96 @@ const loadPaymentMethodsResource = createResource({
 // Uses ERPNext's make_sales_return() which creates a properly structured return document
 // with all child tables (sales_team, taxes, etc.) copied from the original invoice.
 // This ensures sales commissions are correctly reversed when processing returns.
+function applyPreparedReturn(data) {
+	if (data) {
+		// Store the complete return document from make_sales_return.
+		// This includes sales_team entries needed for commission reversal.
+		preparedReturnDoc.value = data;
+		returnId.reset();
+
+		// The API returns original invoice data in _original_invoice for reference
+		const origInvoice = data._original_invoice || {};
+
+		// Filter items that still have quantity available for return.
+		// The API calculates remaining_qty by subtracting previously returned quantities.
+		const availableItems = data.items.filter((item) => item.remaining_qty > 0);
+
+		if (availableItems.length === 0) {
+			showWarning(__("All items from this invoice have already been returned"));
+			originalInvoice.value = null;
+			preparedReturnDoc.value = null;
+			returnItems.value = [];
+			return;
+		}
+
+		// Store original invoice data for display in the UI
+		originalInvoice.value = {
+			name: data.return_against,
+			customer: data.customer,
+			customer_name: origInvoice.customer_name || data.customer_name,
+			company: data.company,
+			posting_date: origInvoice.posting_date,
+			grand_total: origInvoice.grand_total,
+			paid_amount: origInvoice.paid_amount,
+			outstanding_amount: origInvoice.outstanding_amount,
+			payments: origInvoice.payments || [],
+			docstatus: 1, // Already validated by backend
+			is_return: 0,
+		};
+
+		// Map items for UI display and selection.
+		// - sales_invoice_item: links to original item row for accurate return tracking
+		// - remaining_qty: maximum quantity user can return for this item
+		returnItems.value = availableItems.map((item) => ({
+			...item,
+			name: item.sales_invoice_item,
+			quantity: item.remaining_qty,
+			selected: false,
+			return_qty: item.remaining_qty,
+			original_qty: item.original_qty,
+			// Highest refund rate per unit the cashier may set: the selling price, tax included
+			refund_cap: refundCap(item),
+		}));
+		returnItems.value.forEach(normalizeItemQuantity);
+
+		// Calculate payment totals from original invoice for refund handling
+		const totalPaidFromPayments =
+			origInvoice.payments?.reduce((sum, p) => sum + Math.abs(p.amount || 0), 0) || 0;
+		originalPaidAmount.value = origInvoice.paid_amount || totalPaidFromPayments || 0;
+		originalOutstandingAmount.value = origInvoice.outstanding_amount || 0;
+
+		// Detect credit sale (Pay on Account): no payments recorded OR full amount outstanding.
+		// Credit sales don't require cash refund - they reverse the accounts receivable.
+		const hasNoPayments = !origInvoice.payments || origInvoice.payments.length === 0;
+		const isFullyUnpaid =
+			Math.abs(origInvoice.outstanding_amount - origInvoice.grand_total) < 0.01;
+		isOriginalCreditSale.value =
+			hasNoPayments || (totalPaidFromPayments < 0.01 && isFullyUnpaid);
+
+		// Detect partial payment: some amount paid but still has outstanding balance.
+		// Partial payments require proportional refund calculation.
+		isPartiallyPaid.value =
+			originalPaidAmount.value > 0 && originalOutstandingAmount.value > 0;
+
+		// POS Settings may start the return on customer credit (not for a credit sale: that reverses the debt)
+		addToCustomerCredit.value =
+			settingsStore.returnToCreditByDefault && !isOriginalCreditSale.value;
+
+		// Load payment methods if not already loaded
+		if (paymentMethods.value.length === 0 && props.posProfile && !isOffline.value) {
+			loadPaymentMethodsResource.reload();
+		}
+
+		// Set up refund payment rows based on original invoice payments
+		initializePaymentsFromInvoice();
+	}
+}
+
 const fetchInvoiceResource = createResource({
 	url: "pos_next.api.invoices.prepare_return_invoice",
 	auto: false,
 	onSuccess(data) {
-		if (data) {
-			// Store the complete return document from make_sales_return.
-			// This includes sales_team entries needed for commission reversal.
-			preparedReturnDoc.value = data;
-
-			// The API returns original invoice data in _original_invoice for reference
-			const origInvoice = data._original_invoice || {};
-
-			// Filter items that still have quantity available for return.
-			// The API calculates remaining_qty by subtracting previously returned quantities.
-			const availableItems = data.items.filter((item) => item.remaining_qty > 0);
-
-			if (availableItems.length === 0) {
-				showWarning(__("All items from this invoice have already been returned"));
-				originalInvoice.value = null;
-				preparedReturnDoc.value = null;
-				returnItems.value = [];
-				return;
-			}
-
-			// Store original invoice data for display in the UI
-			originalInvoice.value = {
-				name: data.return_against,
-				customer: data.customer,
-				customer_name: origInvoice.customer_name || data.customer_name,
-				company: data.company,
-				posting_date: origInvoice.posting_date,
-				grand_total: origInvoice.grand_total,
-				paid_amount: origInvoice.paid_amount,
-				outstanding_amount: origInvoice.outstanding_amount,
-				payments: origInvoice.payments || [],
-				docstatus: 1, // Already validated by backend
-				is_return: 0,
-			};
-
-			// Map items for UI display and selection.
-			// - sales_invoice_item: links to original item row for accurate return tracking
-			// - remaining_qty: maximum quantity user can return for this item
-			returnItems.value = availableItems.map((item) => ({
-				...item,
-				name: item.sales_invoice_item,
-				quantity: item.remaining_qty,
-				selected: false,
-				return_qty: item.remaining_qty,
-				original_qty: item.original_qty,
-				// Highest refund rate per unit the cashier may set: the selling price, tax included
-				refund_cap: refundCap(item),
-			}));
-			returnItems.value.forEach(normalizeItemQuantity);
-
-			// Calculate payment totals from original invoice for refund handling
-			const totalPaidFromPayments =
-				origInvoice.payments?.reduce((sum, p) => sum + Math.abs(p.amount || 0), 0) || 0;
-			originalPaidAmount.value = origInvoice.paid_amount || totalPaidFromPayments || 0;
-			originalOutstandingAmount.value = origInvoice.outstanding_amount || 0;
-
-			// Detect credit sale (Pay on Account): no payments recorded OR full amount outstanding.
-			// Credit sales don't require cash refund - they reverse the accounts receivable.
-			const hasNoPayments = !origInvoice.payments || origInvoice.payments.length === 0;
-			const isFullyUnpaid =
-				Math.abs(origInvoice.outstanding_amount - origInvoice.grand_total) < 0.01;
-			isOriginalCreditSale.value =
-				hasNoPayments || (totalPaidFromPayments < 0.01 && isFullyUnpaid);
-
-			// Detect partial payment: some amount paid but still has outstanding balance.
-			// Partial payments require proportional refund calculation.
-			isPartiallyPaid.value =
-				originalPaidAmount.value > 0 && originalOutstandingAmount.value > 0;
-
-			// POS Settings may start the return on customer credit (not for a credit sale: that reverses the debt)
-			addToCustomerCredit.value =
-				settingsStore.returnToCreditByDefault && !isOriginalCreditSale.value;
-
-			// Load payment methods if not already loaded
-			if (paymentMethods.value.length === 0 && props.posProfile) {
-				loadPaymentMethodsResource.reload();
-			}
-
-			// Set up refund payment rows based on original invoice payments
-			initializePaymentsFromInvoice();
-		}
+		applyPreparedReturn(data);
 	},
 	onError(error) {
 		console.error("Error fetching invoice:", error);
@@ -1529,60 +1542,9 @@ const fetchInvoiceResource = createResource({
 const createReturnResource = createResource({
 	url: "pos_next.api.invoices.submit_invoice",
 	makeParams() {
-		// Use the prepared return document as the base.
-		// This document was created by ERPNext's make_sales_return() and contains
-		// the sales_team entries from the original invoice.
-		const baseDoc = preparedReturnDoc.value || {};
-
-		const invoiceData = {
-			doctype: "Sales Invoice",
-			pos_profile: props.posProfile,
-			posa_pos_opening_shift: props.posOpeningShift,
-			customer: baseDoc.customer || originalInvoice.value.customer,
-			company: baseDoc.company || originalInvoice.value.company,
-			is_return: 1,
-			return_against: baseDoc.return_against || originalInvoice.value.name,
-			// Setting to 0 ensures GL entries point to original invoice,
-			// which reduces its outstanding amount and updates its status
-			update_outstanding_for_self: 0,
-			is_pos: 1,
-			update_stock: 1,
-			// Include sales_team from the prepared document.
-			// This ensures sales commission is reversed for the returned items.
-			sales_team:
-				baseDoc.sales_team?.map((member) => ({
-					sales_person: member.sales_person,
-					allocated_percentage: member.allocated_percentage || 0,
-				})) || [],
-			// Build items array from user's selection with negative quantities for return
-			items: selectedItems.value.map((item) => ({
-				item_code: item.item_code,
-				item_name: item.item_name,
-				qty: -Math.abs(item.return_qty),
-				rate: item.rate,
-				warehouse: item.warehouse,
-				uom: item.uom,
-				conversion_factor: item.conversion_factor || 1,
-				// Link to original invoice item row for accurate return tracking in ERPNext
-				sales_invoice_item: item.name,
-			})),
-			// Flag to indicate return amount should be added to customer credit balance
-			add_to_customer_balance: addToCustomerCredit.value,
-			// Payment amounts are negative for refunds
-			// If addToCustomerCredit is true, send empty payments array so outstanding stays negative
-			// This negative outstanding becomes customer credit balance
-			payments: addToCustomerCredit.value
-				? []
-				: refundPayments.value.map((payment) => ({
-						mode_of_payment: payment.mode_of_payment,
-						amount: -Math.abs(payment.amount),
-				  })),
-			remarks: returnReason.value || __("Return against {0}", [originalInvoice.value.name]),
-		};
-
 		// Return in the correct format: invoice as JSON string
 		return {
-			invoice: JSON.stringify(invoiceData),
+			invoice: JSON.stringify(withReturnId(buildReturnData())),
 			data: JSON.stringify({}),
 		};
 	},
@@ -1595,30 +1557,123 @@ const createReturnResource = createResource({
 		return data;
 	},
 	onSuccess(data) {
-		submitError.value = "";
-		isSubmitting.value = false;
-		emit("return-created", data);
-
-		// Reload the invoice list to remove fully returned invoices
-		loadInvoicesResource.reload();
-
-		// Close return modal and go back to invoice list
-		closeReturnModal();
-		showSuccess(__("Return invoice {0} created successfully", [data.name]));
+		onReturnCreated(data);
 	},
 	onError(error) {
 		isSubmitting.value = false;
-		const errorMsg = extractErrorMessage(error);
+		let errorMsg = extractErrorMessage(error);
+		if (isConnectionError(error)) {
+			addUnconfirmed(returnId.id, -returnTotal.value);
+			errorMsg = __("The server did not answer. Try again: the return will not be made twice.");
+		}
 		submitError.value = errorMsg;
 		console.error("Error creating return - full error object:", error);
 		openErrorDialog(errorMsg);
 	},
 });
 
+function onReturnCreated(data) {
+	submitError.value = "";
+	isSubmitting.value = false;
+	removeUnconfirmed(returnId.id);
+	returnId.reset();
+	emit("return-created", data);
+
+	// Reload the invoice list to remove fully returned invoices
+	if (isOffline.value) loadOfflineList();
+	else loadInvoicesResource.reload();
+
+	// Close return modal and go back to invoice list
+	closeReturnModal();
+	if (data?.is_offline) {
+		showSuccess(__("Return saved on this counter. It is sent when the counter connects."));
+	} else {
+		showSuccess(__("Return invoice {0} created successfully", [data.name]));
+	}
+}
+
+/** No connection: the return waits in the offline queue and is made when the counter syncs. */
+async function saveReturnOffline() {
+	const invoiceData = withReturnId(buildReturnData());
+	if (!invoiceData.items.length) throw new Error(__("Select items to return"));
+	const saved = await offlineWorker.saveOfflineInvoice(invoiceData);
+	await syncStore.updatePendingCount();
+	onReturnCreated({
+		name: saved?.offline_id || invoiceData.offline_id,
+		is_offline: true,
+		is_return: 1,
+		return_against: invoiceData.return_against,
+		grand_total: -returnTotal.value,
+	});
+}
+
+// Same id on every try while this return is open, so a lost answer cannot refund twice
+const returnId = createCheckoutId();
+function withReturnId(data) {
+	const { offline_id, cart_changed } = returnId.begin(data);
+	return { ...data, offline_id, cart_changed };
+}
+
+/** The return as submit_invoice takes it. */
+function buildReturnData() {
+	// Use the prepared return document as the base.
+	// This document was created by ERPNext's make_sales_return() and contains
+	// the sales_team entries from the original invoice.
+	const baseDoc = preparedReturnDoc.value || {};
+
+	const invoiceData = {
+		doctype: "Sales Invoice",
+		pos_profile: props.posProfile,
+		posa_pos_opening_shift: props.posOpeningShift,
+		customer: baseDoc.customer || originalInvoice.value.customer,
+		company: baseDoc.company || originalInvoice.value.company,
+		is_return: 1,
+		return_against: baseDoc.return_against || originalInvoice.value.name,
+		// Setting to 0 ensures GL entries point to original invoice,
+		// which reduces its outstanding amount and updates its status
+		update_outstanding_for_self: 0,
+		is_pos: 1,
+		update_stock: 1,
+		// Include sales_team from the prepared document.
+		// This ensures sales commission is reversed for the returned items.
+		sales_team:
+			baseDoc.sales_team?.map((member) => ({
+				sales_person: member.sales_person,
+				allocated_percentage: member.allocated_percentage || 0,
+			})) || [],
+		// Build items array from user's selection with negative quantities for return
+		items: selectedItems.value.map((item) => ({
+			item_code: item.item_code,
+			item_name: item.item_name,
+			qty: -Math.abs(item.return_qty),
+			rate: item.rate,
+			warehouse: item.warehouse,
+			uom: item.uom,
+			conversion_factor: item.conversion_factor || 1,
+			// Link to original invoice item row for accurate return tracking in ERPNext
+			sales_invoice_item: item.name,
+		})),
+		// Flag to indicate return amount should be added to customer credit balance
+		add_to_customer_balance: addToCustomerCredit.value,
+		// Payment amounts are negative for refunds
+		// If addToCustomerCredit is true, send empty payments array so outstanding stays negative
+		// This negative outstanding becomes customer credit balance
+		payments: addToCustomerCredit.value
+			? []
+			: refundPayments.value.map((payment) => ({
+					mode_of_payment: payment.mode_of_payment,
+					amount: -Math.abs(payment.amount),
+			  })),
+		remarks: returnReason.value || __("Return against {0}", [originalInvoice.value.name]),
+	};
+	return invoiceData;
+}
+
 // Lifecycle hooks
 onMounted(() => {
 	if (props.posProfile) {
-		loadPaymentMethodsResource.reload();
+		if (isOffline.value) loadOfflinePaymentMethods();
+		else loadPaymentMethodsResource.reload();
 	}
 	document.addEventListener("keydown", handleKeyboardShortcuts);
 });
@@ -1643,6 +1698,8 @@ watch(
 				// Don't show the main dialog with invoice list - go directly to return modal
 				showDialog.value = false;
 				checkValidityAndOpenModal(props.preselectedInvoice.name, true);
+			} else if (isOffline.value) {
+				loadOfflineList();
 			} else {
 				// Normal flow - show the invoice selection dialog
 				loadInvoicesResource.reload();
@@ -1773,6 +1830,7 @@ const filterInvoicesByTerm = (invoices, searchTerm) => {
 	return invoices.filter(
 		(invoice) =>
 			invoice.name.toLowerCase().includes(term) ||
+			invoice.receipt_no?.toLowerCase().includes(term) ||
 			invoice.customer_name?.toLowerCase().includes(term) ||
 			invoice.contact_mobile?.toLowerCase().includes(term)
 	);
@@ -2004,6 +2062,10 @@ function handleValidityResponse(validity) {
  */
 function openReturnModal(invoice) {
 	submitError.value = "";
+	if (isOffline.value) {
+		openOfflineReturn(invoice.name);
+		return;
+	}
 	fetchInvoiceResource.fetch({
 		invoice_name: invoice.name,
 		pos_opening_shift: props.posOpeningShift,
@@ -2017,6 +2079,10 @@ function openReturnModal(invoice) {
  * @param {boolean} fallbackOnError - If true, opens modal directly on validity check error
  */
 async function checkValidityAndOpenModal(invoiceName, fallbackOnError = false) {
+	if (isOffline.value) {
+		openOfflineReturn(invoiceName);
+		return;
+	}
 	try {
 		const validity = await checkInvoiceValidityResource.fetch({
 			invoice_name: invoiceName,
@@ -2046,6 +2112,35 @@ async function searchInvoiceDirectly() {
 	const searchTerm = normalizedSearchTerm.value;
 	if (!searchTerm || !looksLikeInvoiceNumber(searchTerm)) return;
 	await checkValidityAndOpenModal(searchTerm, false);
+}
+
+/** The bill from the list the counter saved (only bills within the return period are in it). */
+async function openOfflineReturn(invoiceName) {
+	submitError.value = "";
+	try {
+		const prepared = await prepareOfflineReturn(props.posProfile, invoiceName);
+		if (paymentMethods.value.length === 0) await loadOfflinePaymentMethods();
+		applyPreparedReturn(prepared);
+		if (originalInvoice.value) returnModal.visible = true;
+	} catch (error) {
+		showError(error?.message || __("Failed to load invoice details"));
+	}
+}
+
+async function loadOfflineList() {
+	const { bills, builtAt } = await offlineReturnableBills(props.posProfile);
+	invoiceList.value = bills;
+	searchedTerm.value = "";
+	offlineBuiltAt.value = builtAt ? String(builtAt).slice(0, 16) : "";
+}
+
+async function loadOfflinePaymentMethods() {
+	try {
+		const cached = await offlineWorker.getCachedPaymentMethods(props.posProfile);
+		if (cached?.length) paymentMethods.value = cached;
+	} catch (error) {
+		console.error("Error loading saved payment methods:", error);
+	}
 }
 
 function closeReturnModal() {
@@ -2148,6 +2243,10 @@ async function handleCreateReturn() {
 	isSubmitting.value = true;
 
 	try {
+		if (isOffline.value) {
+			await saveReturnOffline();
+			return;
+		}
 		const result = await createReturnResource.submit();
 
 		// Check if result contains an error (HTTP 417 might return error in response body)
