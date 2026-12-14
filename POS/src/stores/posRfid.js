@@ -127,8 +127,10 @@ export const usePosRfidStore = defineStore("posRfid", () => {
 		const saved = await getSetting(snapshotKey(), null);
 		if (fresh) {
 			config.value = fresh;
-			if (fresh.enabled && saved?.enabled) snapshot.value = saved;
-			if (!fresh.enabled && saved) await setSetting(snapshotKey(), null);
+			// RFID Settings "Bill at an RFID counter with no connection" switched off: no saved tag list
+			const offlineOn = fresh.enabled && fresh.offline_billing !== 0;
+			if (offlineOn && saved?.enabled) snapshot.value = saved;
+			if (!offlineOn && saved) await setSetting(snapshotKey(), null);
 		} else if (saved?.enabled) {
 			// No connection: the counter keeps the RFID mode it had, reading against the saved tag list
 			config.value = saved.config;
@@ -157,7 +159,14 @@ export const usePosRfidStore = defineStore("posRfid", () => {
 			const snap = await call("pos_next.api.rfid.get_offline_snapshot", {
 				pos_profile: profile.value,
 			});
-			if (!snap?.enabled) return;
+			if (!snap?.enabled) {
+				// offline billing switched off meanwhile: the old tag list must not be billed against
+				if (snapshot.value) {
+					snapshot.value = null;
+					await setSetting(snapshotKey(), null);
+				}
+				return;
+			}
 			snap.set_pieces = {};
 			for (const [component, [serialNo, role]] of Object.entries(snap.components || {})) {
 				(snap.set_pieces[serialNo] ||= []).push({ component, role });
