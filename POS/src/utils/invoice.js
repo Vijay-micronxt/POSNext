@@ -70,3 +70,13 @@ export function getInvoiceStatusTheme(status) {
 
 	return "gray";
 }
+
+/**
+ * Final amount of a bill: the rounded total when the bill is rounded, else the
+ * grand total. ERPNext keeps rounded_total at 0 on bills that are not rounded.
+ * @param {Object} invoice - Invoice with grand_total and rounded_total
+ * @returns {number} Amount the customer pays
+ */
+export function getPayableTotal(invoice) {
+	return Number(invoice?.rounded_total) || Number(invoice?.grand_total) || 0;
+}

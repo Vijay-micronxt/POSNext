@@ -1913,6 +1913,7 @@ def get_invoices(
 			si.posting_date,
 			si.posting_time,
 			si.grand_total,
+			si.rounded_total,
 			si.paid_amount,
 			si.outstanding_amount,
 			si.status,

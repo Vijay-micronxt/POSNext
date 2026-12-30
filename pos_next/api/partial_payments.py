@@ -225,7 +225,8 @@ def get_payment_history(invoice_name: str, include_metadata: bool = True) -> Dic
 			payments.append(payment_record)
 
 	# Calculate totals from invoice (most reliable source)
-	total_paid = flt(invoice.grand_total) - flt(invoice.outstanding_amount)
+	payable = flt(invoice.rounded_total) or flt(invoice.grand_total)
+	total_paid = payable - flt(invoice.outstanding_amount)
 
 	return {
 		"payments": payments,
@@ -542,6 +543,7 @@ def get_partial_paid_invoices(pos_profile: str, limit: int = DEFAULT_INVOICE_LIM
 			"posting_date",
 			"posting_time",
 			"grand_total",
+			"rounded_total",
 			"paid_amount",
 			"outstanding_amount",
 			"status",
@@ -616,6 +618,7 @@ def get_unpaid_invoices(pos_profile: str, limit: int = DEFAULT_INVOICE_LIMIT) ->
 			"posting_date",
 			"posting_time",
 			"grand_total",
+			"rounded_total",
 			"paid_amount",
 			"outstanding_amount",
 			"status",
