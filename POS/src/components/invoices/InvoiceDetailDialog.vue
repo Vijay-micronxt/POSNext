@@ -58,9 +58,11 @@
 							</div>
 						</div>
 						<div class="text-start sm:text-end">
-							<div class="text-xs text-gray-500 mb-1">{{ __("Grand Total") }}</div>
+							<div class="text-xs text-gray-500 mb-1">{{
+								invoiceData.rounded_total ? __("Rounded Total") : __("Grand Total")
+							}}</div>
 							<div class="text-xl md:text-2xl font-bold text-indigo-600">
-								{{ formatCurrency(invoiceData.grand_total) }}
+								{{ formatCurrency(getPayableTotal(invoiceData)) }}
 							</div>
 						</div>
 					</div>
@@ -414,6 +416,25 @@
 									formatCurrency(invoiceData.grand_total)
 								}}</span>
 							</div>
+							<template v-if="invoiceData.rounded_total">
+								<div
+									v-if="invoiceData.rounding_adjustment"
+									class="flex justify-between text-sm"
+								>
+									<span class="text-gray-600">{{ __("Round Off:") }}</span>
+									<span class="font-medium text-gray-900">{{
+										formatCurrency(invoiceData.rounding_adjustment)
+									}}</span>
+								</div>
+								<div class="flex justify-between">
+									<span class="font-semibold text-gray-900">{{
+										__("Rounded Total:")
+									}}</span>
+									<span class="font-bold text-lg text-indigo-600">{{
+										formatCurrency(invoiceData.rounded_total)
+									}}</span>
+								</div>
+							</template>
 							<div
 								v-if="invoiceData.paid_amount"
 								class="flex justify-between text-sm"
@@ -508,7 +529,7 @@
 import { useFormatters } from "@/composables/useFormatters";
 import { usePOSSettingsStore } from "@/stores/posSettings";
 import { DEFAULT_CURRENCY, formatCurrency as formatCurrencyUtil } from "@/utils/currency";
-import { getInvoiceStatusColor } from "@/utils/invoice";
+import { getInvoiceStatusColor, getPayableTotal } from "@/utils/invoice";
 import { logger } from "@/utils/logger";
 import { hydrateLocalOnlyInvoice, isLocalOnlyInvoiceName } from "@/utils/printInvoice";
 import { Button, Dialog, call } from "frappe-ui";
@@ -551,7 +572,7 @@ const isCreditSale = computed(() => {
 	const hasNoPayments = !invoiceData.value.payments || invoiceData.value.payments.length === 0;
 	const totalPaid =
 		invoiceData.value.payments?.reduce((sum, p) => sum + Math.abs(p.amount || 0), 0) || 0;
-	const grandTotal = Math.abs(invoiceData.value.grand_total || 0);
+	const grandTotal = Math.abs(getPayableTotal(invoiceData.value));
 	const outstanding = Math.abs(invoiceData.value.outstanding_amount || 0);
 	// Credit sale if no payments and outstanding equals grand total
 	return hasNoPayments || (totalPaid < 0.01 && Math.abs(outstanding - grandTotal) < 0.01);

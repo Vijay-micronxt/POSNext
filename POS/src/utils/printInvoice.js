@@ -3,6 +3,7 @@ import { logger } from "@/utils/logger";
 import { usePOSSettingsStore } from "@/stores/posSettings";
 import { getOfflineReceiptPayload } from "@/utils/offline/offlineReceiptCache";
 import { getOfflineInvoiceByOfflineId } from "@/utils/offline/sync";
+import { getPayableTotal } from "@/utils/invoice";
 import { offlineWorker } from "@/utils/offline/workerClient";
 import { printHTML as qzPrintHTML } from "@/utils/qzTray";
 
@@ -282,8 +283,19 @@ export function buildReceiptHTML(invoiceData) {
 							  )}</span></div>`
 							: ""
 					}
+					${
+						Number(invoiceData.rounded_total) && Number(invoiceData.rounding_adjustment)
+							? `
+					<div class="total-row"><span>${__("Grand Total:")}</span><span>${formatCurrency(
+									invoiceData.grand_total
+							  )}</span></div>
+					<div class="total-row"><span>${__("Round Off:")}</span><span>${formatCurrency(
+									invoiceData.rounding_adjustment
+							  )}</span></div>`
+							: ""
+					}
 					<div class="total-row grand-total"><span>${__("TOTAL:")}</span><span>${formatCurrency(
-		invoiceData.grand_total
+		getPayableTotal(invoiceData)
 	)}</span></div>
 				</div>
 

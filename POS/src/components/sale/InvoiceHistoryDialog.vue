@@ -120,7 +120,7 @@
 							<!-- Amount & Actions (End Side) -->
 							<div class="flex-shrink-0 flex flex-col items-end">
 								<p class="text-sm font-bold text-gray-900 text-end">
-									{{ formatCurrency(invoice.grand_total) }}
+									{{ formatCurrency(getPayableTotal(invoice)) }}
 								</p>
 								<div class="flex items-center gap-1 mt-2">
 									<button
@@ -223,7 +223,7 @@
 import { useToast } from "@/composables/useToast";
 import { useFormatters } from "@/composables/useFormatters";
 import { DEFAULT_CURRENCY, formatCurrency as formatCurrencyUtil } from "@/utils/currency";
-import { getInvoiceStatusColor } from "@/utils/invoice";
+import { getInvoiceStatusColor, getPayableTotal } from "@/utils/invoice";
 import { Button, Dialog, Input, createResource } from "frappe-ui";
 import { computed, ref, watch } from "vue";
 import ReturnInvoiceDialog from "./ReturnInvoiceDialog.vue";

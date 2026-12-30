@@ -412,7 +412,7 @@
 														{{ __("Total Amount") }}
 													</div>
 													<div class="text-lg font-bold text-gray-900">
-														{{ formatCurrency(invoice.grand_total) }}
+														{{ formatCurrency(getPayableTotal(invoice)) }}
 													</div>
 												</div>
 												<div
@@ -450,7 +450,7 @@
 													:style="{
 														width: `${
 															(invoice.paid_amount /
-																invoice.grand_total) *
+																getPayableTotal(invoice)) *
 															100
 														}%`,
 													}"
@@ -600,7 +600,7 @@
 														{{ __("Total") }}
 													</div>
 													<div class="text-lg font-bold text-indigo-600">
-														{{ formatCurrency(invoice.grand_total) }}
+														{{ formatCurrency(getPayableTotal(invoice)) }}
 													</div>
 												</div>
 											</div>
@@ -946,7 +946,7 @@
 												<p class="text-sm font-bold text-red-600">
 													-{{
 														formatCurrency(
-															Math.abs(invoice.grand_total)
+															Math.abs(getPayableTotal(invoice))
 														)
 													}}
 												</p>
@@ -1029,7 +1029,7 @@ import PaymentDialog from "@/components/sale/PaymentDialog.vue";
 import { useInvoiceFilters } from "@/composables/useInvoiceFilters";
 import { useInvoiceFiltersStore } from "@/stores/invoiceFilters";
 import { DEFAULT_CURRENCY, formatCurrency as formatCurrencyUtil } from "@/utils/currency";
-import { getInvoiceStatusColor } from "@/utils/invoice";
+import { getInvoiceStatusColor, getPayableTotal } from "@/utils/invoice";
 import { useFormatters } from "@/composables/useFormatters";
 import { useToast } from "@/composables/useToast";
 import { Button, call, LoadingIndicator } from "frappe-ui";

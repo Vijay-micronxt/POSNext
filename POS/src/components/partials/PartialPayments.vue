@@ -226,7 +226,7 @@
 												{{ __("Total Amount") }}
 											</div>
 											<div class="text-lg font-bold text-gray-900">
-												{{ formatCurrency(invoice.grand_total) }}
+												{{ formatCurrency(getPayableTotal(invoice)) }}
 											</div>
 										</div>
 										<div
@@ -259,7 +259,7 @@
 											class="h-full bg-gradient-to-r from-green-500 to-green-600 transition-all duration-300"
 											:style="{
 												width: `${
-													(invoice.paid_amount / invoice.grand_total) *
+													(invoice.paid_amount / getPayableTotal(invoice)) *
 													100
 												}%`,
 											}"
@@ -340,7 +340,7 @@
 
 <script setup>
 import { DEFAULT_CURRENCY, formatCurrency as formatCurrencyUtil } from "@/utils/currency";
-import { getInvoiceStatusColor } from "@/utils/invoice";
+import { getInvoiceStatusColor, getPayableTotal } from "@/utils/invoice";
 import PaymentDialog from "@/components/sale/PaymentDialog.vue";
 import { usePOSSettingsStore } from "@/stores/posSettings";
 import { useToast } from "@/composables/useToast";
